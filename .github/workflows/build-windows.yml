@@ -132,9 +132,78 @@ jobs:
           name: RemoteDesk-Android
           path: dist/RemoteDesk-Android.apk
 
+  win7:
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        id: py312
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.8"
+          architecture: x64
+
+      - name: Install dependencies (last versions that support Windows 7)
+        run: python -m pip install -r requirements-win7.txt pyinstaller==5.13.2
+
+      - name: Stamp version
+        shell: pwsh
+        run: Set-Content version.py "VERSION = `"1.0.${{ github.run_number }}`"`nASSET = `"RemoteDesk-Win7.exe`""
+
+      - name: Build RemoteDesk.exe (Windows 7)
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed --name RemoteDesk --icon icon.ico
+          --hidden-import win32timezone --hidden-import servicemanager
+          --hidden-import win32serviceutil --hidden-import win32ts --hidden-import win32profile
+          --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32
+          --hidden-import certifi
+          app.py
+
+      - name: Installer
+        shell: pwsh
+        env:
+          APP_VERSION: 1.0.${{ github.run_number }}
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DOutName=RemoteDesk-Win7-Setup installer\RemoteDesk.iss'
+
+      - name: Service test with the Windows 7 build
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          & "${{ steps.py312.outputs.python-path }}" -m pip install -q -r ..\server\requirements.txt
+          $relay = Start-Process "${{ steps.py312.outputs.python-path }}" -ArgumentList "..\server\relay.py" -PassThru -WindowStyle Hidden
+          Start-Sleep 3
+          Copy-Item dist\RemoteDesk-Win7-Setup.exe dist\RemoteDesk-Setup.exe
+          python tests\ci_service_test.py dist\RemoteDesk.exe test-output-win7
+          $code = $LASTEXITCODE
+          Stop-Process $relay.Id -ErrorAction SilentlyContinue
+          Remove-Item dist\RemoteDesk-Setup.exe
+          exit $code
+
+      - name: Name files for Windows 7 + checksum for auto-update
+        shell: pwsh
+        run: |
+          Copy-Item dist\RemoteDesk.exe dist\RemoteDesk-Win7.exe
+          (Get-FileHash dist\RemoteDesk-Win7.exe -Algorithm SHA256).Hash.ToLower() | Set-Content -NoNewline dist\RemoteDesk-Win7.exe.sha256
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: RemoteDesk-Win7
+          path: |
+            client/dist/RemoteDesk-Win7-Setup.exe
+            client/dist/RemoteDesk-Win7.exe
+            client/dist/RemoteDesk-Win7.exe.sha256
+
   release:
     if: github.ref == 'refs/heads/main'
-    needs: [build, android]
+    needs: [build, android, win7]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v5
@@ -153,6 +222,7 @@ jobs:
             * **RemoteDesk-Setup.exe** - תוכנה למחשב Windows (מומלץ). מריצים, מאשרים, ומסמנים "התקן כשירות מערכת".
             * **RemoteDesk-Android.apk** - אפליקציה לטלפון אנדרואיד, כדי שאפשר יהיה לשלוט בטלפון מרחוק.
             * **RemoteDesk.exe** - גרסה ניידת למחשב, בלי התקנה.
+            * **RemoteDesk-Win7-Setup.exe** - למחשבי **Windows 7** (64 ביט, SP1 עם עדכונים). מתעדכנת לבד בנפרד.
 
             לשליטה **מהטלפון** במחשב לא צריך להתקין כלום: פותחים בדפדפן את https://remote.naftalikempe.com
 
@@ -162,3 +232,6 @@ jobs:
             out/RemoteDesk.exe
             out/RemoteDesk.exe.sha256
             out/RemoteDesk-Android.apk
+            out/RemoteDesk-Win7-Setup.exe
+            out/RemoteDesk-Win7.exe
+            out/RemoteDesk-Win7.exe.sha256

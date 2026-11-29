@@ -5,3 +5,4 @@ pillow>=10
 cryptography>=42
 pywin32>=306; sys_platform == "win32"
 python-bidi>=0.4; sys_platform != "win32"
+certifi

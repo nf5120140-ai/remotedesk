@@ -20,11 +20,20 @@ try:
     from version import VERSION
 except ImportError:
     VERSION = "0.0.0"
+try:
+    from version import ASSET          # "RemoteDesk-Win7.exe" in the Windows 7 build
+except ImportError:
+    ASSET = "RemoteDesk.exe"
 
 REPO = "nf5120140-ai/remotedesk"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
-EXE_NAME = "RemoteDesk.exe"
+EXE_NAME = ASSET
 UA = {"User-Agent": "RemoteDesk-Updater", "Accept": "application/vnd.github+json"}
+
+
+def _ctx():
+    from core import tls_context
+    return tls_context()
 
 
 def parse(v):
@@ -39,7 +48,7 @@ def enabled():
 
 def _get(url, timeout=30):
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=_ctx()) as r:
         return r.read()
 
 
@@ -62,7 +71,7 @@ def download(info, dest: Path, progress=None):
     req = urllib.request.Request(exe_url, headers={"User-Agent": UA["User-Agent"]})
     h = hashlib.sha256()
     tmp = dest.with_suffix(".part")
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+    with urllib.request.urlopen(req, timeout=60, context=_ctx()) as r, open(tmp, "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
         while True:

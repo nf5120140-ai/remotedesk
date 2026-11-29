@@ -54,12 +54,38 @@ def relay_candidates(server):
     return out
 
 
+def tls_context():
+    """System certificates (keeps filters like NetFree working) PLUS a bundled,
+    up-to-date list (old Windows 7 machines often lack newer root certificates)."""
+    import ssl
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+def _supported_kwargs(kw):
+    """Older websockets (Windows 7 build) has no ping_* options for the sync client."""
+    import inspect
+    try:
+        params = inspect.signature(ws_connect).parameters
+    except (TypeError, ValueError):
+        return kw
+    # only options this version names explicitly (extra **kwargs go to the socket)
+    return {k: v for k, v in kw.items() if k in params and params[k].kind != params[k].VAR_KEYWORD}
+
+
 def connect_relay(server, **kw):
     """Open a websocket to the relay, falling back to its other addresses."""
     last = None
+    kw = _supported_kwargs(kw)
     for url in relay_candidates(server):
         try:
-            ws = ws_connect(url, **kw)
+            extra = {"ssl": tls_context()} if url.startswith("wss://") else {}
+            ws = ws_connect(url, **kw, **extra)
             _last_good["url"] = url
             return ws
         except Exception as e:          # blocked / DNS / down -> try the next address

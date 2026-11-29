@@ -163,7 +163,8 @@ def _launch_agent_in_session(session_id):
 
 def _kill_all_agents():
     """Kill every 'RemoteDesk.exe --agent' process (old versions included)."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='RemoteDesk.exe'\" | "
+    # Get-WmiObject: also works with PowerShell 2.0 (Windows 7)
+    ps = ("Get-WmiObject Win32_Process -Filter \"Name='RemoteDesk.exe'\" | "
           "Where-Object { $_.CommandLine -like '*--agent*' } | "
           "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }")
     try:

@@ -1,4 +1,7 @@
 ; Inno Setup script - builds RemoteDesk-Setup.exe (Hebrew installer)
+#ifndef OutName
+  #define OutName "RemoteDesk-Setup"
+#endif
 #define AppVersion GetEnv("APP_VERSION")
 #if AppVersion == ""
   #define AppVersion "1.0.0"
@@ -13,7 +16,7 @@ DefaultDirName={autopf}\RemoteDesk
 DefaultGroupName=RemoteDesk
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-OutputBaseFilename=RemoteDesk-Setup
+OutputBaseFilename={#OutName}
 SetupIconFile=..\icon.ico
 UninstallDisplayIcon={app}\RemoteDesk.exe
 PrivilegesRequired=admin

@@ -1,0 +1,8 @@
+# Windows 7 build (Python 3.8): last versions that still support Python 3.8 / Windows 7
+websockets==13.1
+mss==9.0.2
+pynput==1.7.7
+pillow==10.4.0
+cryptography==41.0.7
+pywin32==306
+certifi
