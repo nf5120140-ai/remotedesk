@@ -78,8 +78,10 @@ FILE_CHUNK = 256 * 1024
 MAX_FILE = 4 * 1024 * 1024 * 1024   # 4 GB
 
 MSG_JSON = 0
-MSG_FRAME = 1
+MSG_FRAME = 1      # full JPEG frame
 MSG_FILE = 2
+MSG_RECTS = 3      # only the changed parts: repeated [x,y,w,h:u16][len:u32][jpeg]
+RECT_BANDS = 8
 
 ERRORS = {
     "offline": "המחשב המרוחק כבוי, לא מחובר לאינטרנט, או שהמספר שגוי",
@@ -137,6 +139,43 @@ def _secure_dir():
                            capture_output=True, creationflags=0x08000000)
         except Exception:
             pass
+
+
+def setup_crash_log(name):
+    """Write start/exit, unhandled errors and hard crashes to <config>/<name>.log,
+    so 'the window just closed' can be diagnosed."""
+    import atexit
+    import faulthandler
+    import traceback
+    try:
+        _secure_dir()
+        path = CONFIG_DIR / f"{name}.log"
+        if path.exists() and path.stat().st_size > 512 * 1024:
+            path.replace(path.with_suffix(".old.log"))
+        f = open(path, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        return None
+    try:
+        from version import VERSION as ver
+    except Exception:
+        ver = "?"
+    f.write(f"\n=== start {time.strftime('%Y-%m-%d %H:%M:%S')} version {ver} pid {os.getpid()} args {sys.argv[1:]}\n")
+
+    def log_exc(prefix, t, v, tb):
+        f.write(f"{time.strftime('%H:%M:%S')} {prefix}\n" + "".join(traceback.format_exception(t, v, tb)))
+
+    sys.excepthook = lambda t, v, tb: log_exc("UNHANDLED ERROR", t, v, tb)
+    threading.excepthook = lambda a: log_exc(f"ERROR in thread {a.thread.name if a.thread else '?'}",
+                                             a.exc_type, a.exc_value, a.exc_traceback)
+    if sys.stderr is None or sys.stdout is None:      # windowed exe: keep stderr output
+        sys.stderr = sys.stdout = f
+    try:
+        os.dup2(f.fileno(), 2)          # native crashes (e.g. Tcl panics) write to fd 2
+    except Exception:
+        pass
+    faulthandler.enable(f, all_threads=True)
+    atexit.register(lambda: f.write(f"=== exit {time.strftime('%H:%M:%S')}\n"))
+    return f
 
 
 def load_config():
@@ -739,6 +778,10 @@ class HostService(threading.Thread):
         elif t == "settings":
             if self.streamer:
                 self.streamer.update_settings(m)
+        elif t == "hello":
+            if self.streamer and "rects" in (m.get("caps") or []):
+                self.streamer.rects_ok = True
+                self.streamer.force = True
         elif t == "file_begin":
             try:
                 self.files.begin(m.get("name", "file"), m.get("size", 0))
@@ -756,8 +799,56 @@ class HostService(threading.Thread):
                 pass
 
 
+def encode_rects(prev, img, quality, bands=RECT_BANDS):
+    """Changed regions between two same-size RGB images, one per horizontal band.
+    Returns bytes for MSG_RECTS, b"" if nothing changed, or None if most of
+    the screen changed (then a full frame is cheaper)."""
+    from PIL import ImageChops
+    w, h = img.size
+    diff = ImageChops.difference(img, prev)
+    rects = []
+    bh = (h + bands - 1) // bands
+    for i in range(bands):
+        y0, y1 = i * bh, min(h, (i + 1) * bh)
+        if y0 >= y1:
+            break
+        bb = diff.crop((0, y0, w, y1)).getbbox()
+        if bb:
+            rects.append((bb[0], y0 + bb[1], bb[2] - bb[0], bb[3] - bb[1]))
+    # merge rects of neighbouring bands that touch, to avoid seams
+    merged = []
+    for r in rects:
+        if merged:
+            x, y, rw, rh = merged[-1]
+            if r[1] == y + rh and not (r[0] > x + rw or r[0] + r[2] < x):
+                nx, nx2 = min(x, r[0]), max(x + rw, r[0] + r[2])
+                merged[-1] = (nx, y, nx2 - nx, rh + r[3])
+                continue
+        merged.append(r)
+    if not merged:
+        return b""
+    if sum(r[2] * r[3] for r in merged) > 0.55 * w * h:
+        return None
+    out = bytearray()
+    for x, y, rw, rh in merged:
+        buf = io.BytesIO()
+        img.crop((x, y, x + rw, y + rh)).save(buf, "JPEG", quality=quality)
+        j = buf.getvalue()
+        out += struct.pack(">HHHHI", x, y, rw, rh, len(j)) + j
+    return bytes(out)
+
+
+def decode_rects(data):
+    """Yields (x, y, w, h, jpeg_bytes) from a MSG_RECTS payload."""
+    o = 0
+    while o + 12 <= len(data):
+        x, y, w, h, n = struct.unpack(">HHHHI", data[o:o + 12])
+        yield x, y, w, h, data[o + 12:o + 12 + n]
+        o += 12 + n
+
+
 class ScreenStreamer(threading.Thread):
-    MAX_IN_FLIGHT = 2
+    MAX_IN_FLIGHT = 4
 
     def __init__(self, host: HostService):
         super().__init__(daemon=True)
@@ -768,6 +859,7 @@ class ScreenStreamer(threading.Thread):
         self.fps = max(1, int(self.cfg.get("fps", 15)))
         self.monitor_index = int(self.cfg.get("monitor", 1))
         self.monitor = {"left": 0, "top": 0, "width": 1, "height": 1}
+        self.rects_ok = False          # viewer announced it understands MSG_RECTS
         self.in_flight = 0
         self.cv = threading.Condition()
         self.stop_flag = threading.Event()
@@ -796,6 +888,7 @@ class ScreenStreamer(threading.Thread):
         import mss
         from PIL import Image
         last_crc = None
+        prev = None
         last_send = 0.0
         sct = None
         try:
@@ -841,17 +934,30 @@ class ScreenStreamer(threading.Thread):
                 if crc == last_crc and not self.force:
                     last_send = time.time()
                     continue
+                full = self.force or prev is None
                 last_crc, self.force = crc, False
                 img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
                 if img.width > self.max_width:
                     h = int(img.height * self.max_width / img.width)
                     img = img.resize((self.max_width, h), Image.BILINEAR)
-                buf = io.BytesIO()
-                img.save(buf, "JPEG", quality=self.quality)
+                kind, payload = MSG_FRAME, None
+                if self.rects_ok and not full and prev.size == img.size:
+                    payload = encode_rects(prev, img, self.quality)
+                    if payload == b"":            # identical after scaling
+                        prev = img
+                        last_send = time.time()
+                        continue
+                    if payload is not None:
+                        kind = MSG_RECTS
+                if payload is None:
+                    buf = io.BytesIO()
+                    img.save(buf, "JPEG", quality=self.quality)
+                    payload = buf.getvalue()
+                prev = img
                 try:
                     with self.cv:
                         self.in_flight += 1
-                    self.host.chan.send(MSG_FRAME, buf.getvalue())
+                    self.host.chan.send(kind, payload)
                 except Exception:
                     break
                 last_send = time.time()
@@ -894,6 +1000,7 @@ class ViewerSession(threading.Thread):
         self.ws = None
         self.chan = None
         self.closed = False
+        self.on_rects = None          # set by viewers that can apply partial updates
         self.remote_name = ""
         self.file_lock = threading.Lock()
 
@@ -946,6 +1053,8 @@ class ViewerSession(threading.Thread):
 
     def run(self):
         reason = "החיבור נסגר"
+        if self.on_rects:
+            self.send(type="hello", caps=["rects"])
         try:
             for msg in self.ws:
                 if not isinstance(msg, (bytes, bytearray)):
@@ -956,6 +1065,8 @@ class ViewerSession(threading.Thread):
                     continue
                 if kind == MSG_FRAME:
                     self.on_frame(body)
+                elif kind == MSG_RECTS and self.on_rects:
+                    self.on_rects(body)
                 elif kind == MSG_JSON:
                     if body.get("type") == "bye":
                         reason = body.get("reason", reason)

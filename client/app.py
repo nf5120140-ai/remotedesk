@@ -10,6 +10,7 @@ RemoteDesk - שליטה מרחוק על מחשב (כמו AnyDesk).
   RemoteDesk.exe --service  שירות Windows (SYSTEM) - מופעל אוטומטית
   RemoteDesk.exe --agent    סוכן השליטה בתוך ה-session - מופעל על ידי השירות
 """
+import collections
 import io
 import json
 import os
@@ -68,7 +69,8 @@ class ViewerWindow(tk.Toplevel):
         self.geometry("1280x780")
         self.configure(bg="black")
         self.session = session
-        self.frames = queue.Queue(maxsize=2)
+        self.frames = collections.deque()      # ("f", jpeg) full frames / ("r", rects) updates
+        self.fb = None                          # the remote screen, as received
         self.photo = None
         self.remote_w, self.remote_h = 1, 1
         self.img_box = (0, 0, 1, 1)
@@ -119,10 +121,10 @@ class ViewerWindow(tk.Toplevel):
 
     # ---- called from the network thread
     def push_frame(self, data):
-        try:
-            self.frames.put_nowait(data)
-        except queue.Full:
-            self.session.ack()
+        self.frames.append(("f", data))
+
+    def push_rects(self, data):
+        self.frames.append(("r", data))
 
     def push_message(self, m):
         self.after(0, self.handle_message, m)
@@ -156,23 +158,33 @@ class ViewerWindow(tk.Toplevel):
     def pump(self):
         if self.closed:
             return
-        data = None
-        try:
-            while True:
-                if data is not None:
+        items = []
+        while self.frames:
+            items.append(self.frames.popleft())
+        if items:
+            # a full frame makes everything before it irrelevant
+            last_full = max((i for i, it in enumerate(items) if it[0] == "f"), default=-1)
+            changed = False
+            for i, (kind, data) in enumerate(items):
+                try:
+                    if i < last_full:
+                        continue
+                    if kind == "f":
+                        self.fb = Image.open(io.BytesIO(data)).convert("RGB")
+                        changed = True
+                    elif self.fb is not None:
+                        for x, y, w, h, j in core.decode_rects(data):
+                            self.fb.paste(Image.open(io.BytesIO(j)), (x, y))
+                        changed = True
+                except Exception:
+                    pass
+                finally:
                     self.session.ack()
-                data = self.frames.get_nowait()
-        except queue.Empty:
-            pass
-        if data is not None:
-            try:
-                self.show(data)
-            finally:
-                self.session.ack()
+            if changed:
+                self.show(self.fb)
         self.after(15, self.pump)
 
-    def show(self, data):
-        img = Image.open(io.BytesIO(data))
+    def show(self, img):
         cw, ch = max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
         scale = min(cw / img.width, ch / img.height)
         w, h = max(1, int(img.width * scale)), max(1, int(img.height * scale))
@@ -753,6 +765,7 @@ class App(tk.Tk):
             on_frame=lambda d: holder["w"].push_frame(d) if "w" in holder else sess.ack(),
             on_message=lambda m: self.after(0, self._viewer_message, rid, m, holder),
             on_closed=lambda r: holder["w"].push_closed(r) if "w" in holder else None)
+        sess.on_rects = lambda d: holder["w"].push_rects(d) if "w" in holder else sess.ack()
         if wait["win"]:
             ttk.Button(wait["win"].winfo_children()[0], text=T("ביטול"), command=sess.cancel).pack(pady=(12, 0))
 
@@ -823,6 +836,10 @@ class App(tk.Tk):
 
 
 def main():
+    if "--agent" in sys.argv:
+        core.setup_crash_log("agent")
+    elif "--service" not in sys.argv:
+        core.setup_crash_log("gui")
     if "--service" in sys.argv:
         winsvc.run_service()
         return
@@ -846,6 +863,8 @@ def main():
     core.set_dpi_aware()
     try:
         app = App()
+        # errors inside button handlers etc. go to the log instead of vanishing
+        app.report_callback_exception = lambda t, v, tb: sys.excepthook(t, v, tb)
     except PermissionError:
         r = tk.Tk()
         r.withdraw()

@@ -335,6 +335,7 @@ class Session {
       catch { return; }
       this.recvCtr = ctr;
       if (pt[0] === MSG_FRAME) this.h.onFrame(pt.subarray(1));
+      else if (pt[0] === 3) this.h.onRects && this.h.onRects(pt.subarray(1));
       else if (pt[0] === MSG_JSON) {
         const m = JSON.parse(dec.decode(pt.subarray(1)));
         if (m.type === "bye") this.byeReason = m.reason;
@@ -403,7 +404,7 @@ function busy(on) {
 async function start(id, opts) {
   $("err").textContent = "";
   busy(true);
-  const s = pending = new Session({ onFrame, onMessage, onClosed });
+  const s = pending = new Session({ onFrame, onRects, onMessage, onClosed });
   opts.onRetry = (n) => { $("err").textContent = `השרת מתעורר, מנסה שוב... (${n}/5)`; };
   if (opts.method === "request") {
     $("code").textContent = "··· ···"; $("waiting").style.display = "flex";
@@ -426,6 +427,7 @@ async function start(id, opts) {
   $("pw").value = "";
   if (opts.remember || opts.method === "trust") saveComputer(id, { name: savedAll()[id]?.name || s.remoteName || fmt(id) });
   session = s; session.hostId = id;
+  s.send({ type: "hello", caps: ["rects"] });
   // remember how we got in (memory only) so a dropped connection can resume by itself
   session.resume = opts.method === "request" ? null : { method: opts.method, password: opts.password, trustKey: opts.trustKey };
   startSession();
@@ -454,7 +456,7 @@ $("ask").onclick = () => {
 // =====================================================================
 const canvas = $("screen"), ctx = canvas.getContext("2d");
 let frame = null;                  // ImageBitmap of last frame
-let decoding = false, pendingFrame = null;
+
 let view = { zoom: 1, ox: 0, oy: 0 };   // zoom/pan on top of "fit"
 let box = { x: 0, y: 0, w: 1, h: 1 };   // where the remote screen is drawn (CSS px)
 let cursor = { x: 0.5, y: 0.5 };        // touchpad mode cursor (normalized)
@@ -500,21 +502,44 @@ function draw() {
   }
 }
 
-function onFrame(bytes) {
-  // keep only the newest frame; always ack so the host keeps streaming
-  if (decoding) {
-    if (pendingFrame) session && session.send({ type: "ack" });   // dropped frame
-    pendingFrame = bytes; return;
+// The remote screen is kept in an off-screen canvas: full frames replace it,
+// "rects" updates repaint only the parts that changed.
+const fb = document.createElement("canvas"), fbx = fb.getContext("2d");
+let updates = [], applying = false;
+function onFrame(bytes) { updates.push(["f", bytes]); applyUpdates(); }
+function onRects(bytes) { updates.push(["r", bytes]); applyUpdates(); }
+const jpeg = (u8) => createImageBitmap(new Blob([u8], { type: "image/jpeg" }));
+async function applyUpdates() {
+  if (applying) return;
+  applying = true;
+  while (updates.length) {
+    const items = updates.splice(0);
+    let lastFull = -1;
+    items.forEach((it, i) => { if (it[0] === "f") lastFull = i; });
+    for (let i = 0; i < items.length; i++) {
+      const [kind, data] = items[i];
+      try {
+        if (i < lastFull) continue;            // superseded by a newer full frame
+        if (kind === "f") {
+          const bmp = await jpeg(data);
+          if (fb.width !== bmp.width || fb.height !== bmp.height) { fb.width = bmp.width; fb.height = bmp.height; }
+          fbx.drawImage(bmp, 0, 0); bmp.close && bmp.close();
+          frame = fb;
+        } else if (frame) {
+          const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+          for (let o = 0; o + 12 <= data.length;) {
+            const x = dv.getUint16(o), y = dv.getUint16(o + 2), n = dv.getUint32(o + 8);
+            const bmp = await jpeg(data.subarray(o + 12, o + 12 + n));
+            fbx.drawImage(bmp, x, y); bmp.close && bmp.close();
+            o += 12 + n;
+          }
+        }
+      } catch (e) { /* skip a broken update */ }
+      finally { session && session.send({ type: "ack" }); }
+    }
+    draw();
   }
-  decoding = true;
-  createImageBitmap(new Blob([bytes], { type: "image/jpeg" })).then((bmp) => {
-    if (frame && frame.close) frame.close();
-    frame = bmp; draw();
-  }).catch(() => {}).finally(() => {
-    decoding = false;
-    session && session.send({ type: "ack" });
-    if (pendingFrame) { const p = pendingFrame; pendingFrame = null; onFrame(p); }
-  });
+  applying = false;
 }
 
 function onMessage(m) {
@@ -526,7 +551,7 @@ function onMessage(m) {
       for (let i = 1; i <= n; i++) sel.add(new Option("מסך " + i, i));
     }
     sel.value = m.monitor || 1;
-    $("status").textContent = `${m.width}×${m.height} 🔒`;
+    $("status").textContent = `\u200E${m.width}×${m.height} 🔒`;
   } else if (m.type === "trust_grant") {
     if (session && session.hostId) {
       saveComputer(session.hostId, { key: m.key, name: savedAll()[session.hostId]?.name || m.host_name || fmt(session.hostId) });
@@ -550,7 +575,7 @@ function onClosed(reason) {
 
 async function reconnect(id, how, reason, attempt) {
   toast(`החיבור נפל - מתחבר מחדש... (${attempt}/5)`, 6000);
-  const s = new Session({ onFrame, onMessage, onClosed });
+  const s = new Session({ onFrame, onRects, onMessage, onClosed });
   session = s; s.hostId = id; s.resume = how;
   try {
     await s.connect(id, { ...how });
@@ -564,8 +589,9 @@ async function reconnect(id, how, reason, attempt) {
     }
     return;
   }
-  pendingFrame = null; decoding = false;
+  updates = [];
   toast("✅ מחובר שוב", 1500);
+  s.send({ type: "hello", caps: ["rects"] });
   const [q, w] = $("b-quality").value.split(",").map(Number);
   s.send({ type: "settings", quality: q, max_width: w });
 }
