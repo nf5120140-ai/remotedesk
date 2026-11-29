@@ -66,7 +66,8 @@ class ViewerWindow(tk.Toplevel):
     def __init__(self, master, session, title):
         super().__init__(master)
         self.title(title)
-        self.geometry("1280x780")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{int(sw * 0.85)}x{int(sh * 0.85)}+{int(sw * 0.075)}+{int(sh * 0.04)}")
         self.configure(bg="black")
         self.session = session
         self.frames = collections.deque()      # ("f", jpeg) full frames / ("r", rects) updates
@@ -265,8 +266,18 @@ class App(tk.Tk):
         super().__init__()
         self.cfg = core.load_config()
         self.title(T(f"{APP_NAME} - שליטה מרחוק"))
-        self.geometry("620x500")
-        self.resizable(False, False)
+        # Size the window for the screen's scaling (125% / 150% / 200% ...):
+        # Tk measures fonts in points, so a fixed pixel size cuts text off.
+        try:
+            f = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
+        except Exception:
+            f = 1.0
+        w, h = int(640 * f), int(500 * f)
+        w = min(w, int(self.winfo_screenwidth() * 0.95))
+        h = min(h, int(self.winfo_screenheight() * 0.9))
+        self.geometry(f"{w}x{h}")
+        self.minsize(int(560 * f), int(460 * f))
+        self.resizable(True, True)
         style = ttk.Style(self)
         try:
             style.theme_use("vista" if sys.platform == "win32" else "clam")
@@ -328,7 +339,7 @@ class App(tk.Tk):
         self.connect_btn.pack(side="right")
         ttk.Label(box2, text=T("טיפ: מחשבים שסימנת \"שמור\" מופיעים בלשונית \"מחשבים שמורים\" - "
                                "לחיצה כפולה ונכנסים בלי סיסמה."), foreground="gray",
-                  font=(FONT, 9), wraplength=540, justify="right").pack(anchor="e", pady=(8, 0))
+                  font=(FONT, 9), wraplength=int(540 * f), justify="right").pack(anchor="e", pady=(8, 0))
 
         # ================= Saved computers tab (computers I can enter)
         ttk.Label(tab_saved, text=T("מחשבים שאפשר להיכנס אליהם בלחיצה כפולה, בלי סיסמה:"),
@@ -358,13 +369,13 @@ class App(tk.Tk):
         ttk.Button(tb, text=T("בטל הכול"), command=self.revoke_all).pack(side="right", padx=2)
         ttk.Label(tab_trusted, text=T("מחשב נכנס לרשימה כשמאשרים בקשת גישה עם \"אפשר תמיד\", "
                                       "או כשמתחברים עם הסיסמה ומסמנים \"שמור\"."),
-                  foreground="gray", font=(FONT, 9), wraplength=540, justify="right").pack(anchor="e", pady=(8, 0))
+                  foreground="gray", font=(FONT, 9), wraplength=int(540 * f), justify="right").pack(anchor="e", pady=(8, 0))
         self.trusted_ids = []
 
         # ================= Settings tab
         box3 = ttk.LabelFrame(tab_settings, text=T(" גישה מלאה (מנהל מערכת) "), padding=10, labelanchor="ne")
         box3.pack(fill="x")
-        self.svc_label = ttk.Label(box3, text="", font=(FONT, 10), justify="right", wraplength=520)
+        self.svc_label = ttk.Label(box3, text="", font=(FONT, 10), justify="right", wraplength=int(520 * f))
         self.svc_label.pack(side="top", anchor="e")
         btns = ttk.Frame(box3)
         btns.pack(side="top", anchor="e", pady=(6, 0))
