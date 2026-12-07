@@ -25,11 +25,13 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
 
 import core
+import transfer
 import updater
 import approval
 import winsvc
 
 APP_NAME = "RemoteDesk"
+DND_OK = False          # drag & drop of files (tkinterdnd2), set when the main window starts
 FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 
 # Windows draws Hebrew right-to-left by itself. Linux/macOS Tk does not.
@@ -82,8 +84,9 @@ class ViewerWindow(tk.Toplevel):
         bar.pack(fill="x")
         # right-to-left toolbar
         ttk.Button(bar, text=T("Ctrl+Alt+Del"), command=lambda: self.send(type="cad")).pack(side="right", padx=2, pady=2)
-        ttk.Button(bar, text=T("הקלד טקסט מהלוח"), command=self.paste_text).pack(side="right", padx=2)
-        ttk.Button(bar, text=T("שלח קובץ"), command=self.send_file).pack(side="right", padx=2)
+        ttk.Button(bar, text=T("📤 שלח קבצים"), command=self.send_file).pack(side="right", padx=2)
+        ttk.Button(bar, text=T("📂 קבצים במחשב המרוחק"), command=self.browse_remote).pack(side="right", padx=2)
+        ttk.Button(bar, text=T("הקלד את הלוח"), command=self.paste_text).pack(side="right", padx=2)
         ttk.Label(bar, text=T("איכות:")).pack(side="right", padx=(12, 2))
         self.quality = tk.StringVar(value=T("מאוזן"))
         self.presets = {T("מהיר"): (35, 1280), T("מאוזן"): (60, 1600), T("גבוה"): (85, 2560),
@@ -118,6 +121,19 @@ class ViewerWindow(tk.Toplevel):
         c.bind("<KeyRelease>", lambda e: self.on_key(e, False))
         c.bind("<Enter>", lambda e: c.focus_set())
         self.protocol("WM_DELETE_WINDOW", self.close)
+        self.browser = None
+        self.last_remote_dir = None
+        self.last_local_dir = None
+        self.done_files = []
+        # copy here -> paste there (and back), no buttons needed
+        self.clip = transfer.ClipboardSync(lambda text: self.send(type="clipboard", text=text))
+        self.clip.start()
+        if DND_OK:
+            try:
+                self.canvas.drop_target_register("DND_Files")
+                self.canvas.dnd_bind("<<Drop>>", self.on_drop)
+            except Exception:
+                pass
         self.after(15, self.pump)
 
     # ---- called from the network thread
@@ -145,14 +161,27 @@ class ViewerWindow(tk.Toplevel):
             self.monitor_var.set(str(m.get("monitor", 1)))
             self.status.config(text=T(f"מחובר  {self.remote_w}x{self.remote_h}  🔒 מוצפן"))
         elif t == "file_done":
-            info(f"הקובץ התקבל במחשב המרוחק:\n{m.get('path', '')}", self)
+            self.done_files.append(m.get("path", ""))
+            self.status.config(text=T(f"✅ נשמר במחשב המרוחק: {m.get('path', '')}"))
         elif t == "file_error":
             error(f"שליחת הקובץ נכשלה: {m.get('message', '')}", self)
+        elif t == "clipboard":
+            self.clip.receive(m.get("text", ""))
+        elif t == "download_start":
+            self.status.config(text=T(f"מוריד את {m.get('name', '')}..."))
+        elif t == "download_done":
+            self.status.config(text=T(f"✅ הקובץ הורד: {m.get('path', '')}"))
+            info(f"הקובץ הורד למחשב הזה:\n{m.get('path', '')}", self)
+        elif t == "get_file_error":
+            error(f"ההורדה נכשלה: {m.get('message', '')}", self)
+        elif t in ("places", "dir", "dir_error") and self.browser is not None:
+            self.browser.on_message(m)
 
     def on_closed(self, reason):
         if self.closed:
             return
         self.closed = True
+        self.clip.stop()
         info(f"החיבור הסתיים: {reason}", self)
         self.destroy()
 
@@ -231,22 +260,59 @@ class ViewerWindow(tk.Toplevel):
         if text:
             self.send(type="type_text", text=text)
 
+    # ---------------------------------------------------------------- files
     def send_file(self):
-        path = filedialog.askopenfilename(parent=self, title=T("בחר קובץ לשליחה"))
-        if not path:
+        paths = filedialog.askopenfilenames(parent=self, title=T("בחר קבצים לשליחה"))
+        if not paths:
             return
+        RemoteBrowser(self, mode="choose", on_choose=lambda folder: self.send_files(paths, folder))
 
-        def progress(sent, total):
-            pct = int(sent * 100 / total) if total else 100
-            self.after(0, lambda: self.status.config(text=T(f"שולח קובץ... {pct}%")))
+    def send_files(self, paths, folder):
+        """Send files one after the other into `folder` on the remote computer
+        (None = the remote side's default folder)."""
+        files = [p for p in paths if os.path.isfile(p)]
+        if not files:
+            return
+        if folder:
+            self.last_remote_dir = folder
 
         def work():
-            try:
-                self.session.send_file(path, progress)
-            except Exception as e:
-                self.after(0, error, f"שליחת הקובץ נכשלה: {e}", self)
+            for i, path in enumerate(files, 1):
+                name = os.path.basename(path)
+
+                def progress(sent, total, name=name, i=i):
+                    pct = int(sent * 100 / total) if total else 100
+                    self.after(0, lambda: self.status.config(
+                        text=T(f"שולח {name} ({i}/{len(files)})... {pct}%")))
+                try:
+                    self.session.send_file(path, progress, folder=folder)
+                except Exception as e:
+                    self.after(0, error, f"שליחת הקובץ נכשלה: {e}", self)
+                    return
 
         threading.Thread(target=work, daemon=True).start()
+
+    def on_drop(self, event):
+        """Files dragged from this computer onto the remote screen."""
+        paths = list(self.tk.splitlist(event.data))
+        files = [p for p in paths if os.path.isfile(p)]
+        if len(files) < len(paths):
+            warn("אפשר לגרור קבצים בלבד (לא תיקיות).", self)
+        if files:
+            self.send_files(files, self.last_remote_dir)
+        return event.action
+
+    def browse_remote(self):
+        RemoteBrowser(self, mode="browse", on_download=self.download)
+
+    def download(self, remote_path):
+        folder = filedialog.askdirectory(parent=self, title=T("לאן לשמור במחשב הזה?"),
+                                         initialdir=self.last_local_dir or os.path.expanduser("~"))
+        if not folder:
+            return
+        self.last_local_dir = folder
+        self.session.download_dir = folder
+        self.send(type="get_file", path=remote_path)
 
     def change_quality(self, _e=None):
         q, w = self.presets[self.quality.get()]
@@ -254,8 +320,147 @@ class ViewerWindow(tk.Toplevel):
 
     def close(self):
         self.closed = True
+        self.clip.stop()
         self.session.close()
         self.destroy()
+
+
+# ==========================================================================
+# Folders of the remote computer: choose where to save / download a file
+# ==========================================================================
+class RemoteBrowser(tk.Toplevel):
+    def __init__(self, viewer, mode, on_choose=None, on_download=None):
+        super().__init__(viewer)
+        self.viewer, self.mode = viewer, mode
+        self.on_choose, self.on_download = on_choose, on_download
+        self.title(T("בחר תיקייה במחשב המרוחק" if mode == "choose" else "קבצים במחשב המרוחק"))
+        f = getattr(viewer.master, "scale", 1.0)
+        self.geometry(f"{int(560 * f)}x{int(480 * f)}")
+        self.transient(viewer)
+        self.path = None
+        self.parent_path = None
+        self.entries = []
+        self.got_reply = False
+        viewer.browser = self
+
+        top = ttk.Frame(self, padding=8)
+        top.pack(fill="x")
+        self.places_bar = ttk.Frame(top)
+        self.places_bar.pack(fill="x")
+        nav = ttk.Frame(top)
+        nav.pack(fill="x", pady=(8, 0))
+        ttk.Button(nav, text=T("⬆ למעלה"), command=self.up).pack(side="right")
+        self.path_label = ttk.Label(nav, text=T("טוען..."), font=(FONT, 10, "bold"))
+        self.path_label.pack(side="right", padx=8)
+
+        self.listbox = tk.Listbox(self, font=(FONT, 11), activestyle="none", justify="right",
+                                  selectbackground="#c62828")
+        self.listbox.pack(fill="both", expand=True, padx=8)
+        self.listbox.bind("<Double-Button-1>", lambda e: self.open_selected())
+        self.listbox.bind("<Return>", lambda e: self.open_selected())
+
+        bottom = ttk.Frame(self, padding=8)
+        bottom.pack(fill="x")
+        if mode == "choose":
+            ttk.Button(bottom, text=T("✔ שמור כאן"), command=self.choose).pack(side="right", padx=2)
+        else:
+            ttk.Button(bottom, text=T("⬇ הורד את הקובץ למחשב הזה"), command=self.download).pack(side="right", padx=2)
+        ttk.Button(bottom, text=T("סגור" if mode == "browse" else "ביטול"), command=self.close).pack(side="left", padx=2)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        viewer.send(type="places")
+        self.after(5000, self.check_reply)
+
+    def check_reply(self):
+        if self.got_reply or not self.winfo_exists():
+            return
+        # older remote version (or the phone app) cannot browse folders
+        if self.mode == "choose":
+            info("המחשב המרוחק לא מאפשר לבחור תיקייה (גרסה ישנה או טלפון).\n"
+                 "הקבצים יישמרו בתיקיית ברירת המחדל שלו.", self)
+            cb = self.on_choose
+            self.close()
+            cb(None)
+        else:
+            error("המחשב המרוחק לא תומך בדפדוף בקבצים (צריך לעדכן אותו).", self)
+            self.close()
+
+    def on_message(self, m):
+        self.got_reply = True
+        t = m.get("type")
+        if t == "places":
+            for w in self.places_bar.winfo_children():
+                w.destroy()
+            for p in m.get("items", []):
+                ttk.Button(self.places_bar, text=T(p["name"]),
+                           command=lambda path=p["path"]: self.go(path)).pack(side="right", padx=2, pady=2)
+            start = self.viewer.last_remote_dir or (m["items"][0]["path"] if m.get("items") else m.get("default"))
+            if start:
+                self.go(start)
+        elif t == "dir":
+            self.path, self.parent_path = m["path"], m.get("parent")
+            self.entries = m.get("entries", [])
+            self.path_label.config(text=T(self.path))
+            self.listbox.delete(0, "end")
+            for e in self.entries:
+                if e["dir"]:
+                    self.listbox.insert("end", T(f"📁  {e['name']}"))
+                else:
+                    self.listbox.insert("end", T(f"📄  {e['name']}   ({human_size(e['size'])})"))
+        elif t == "dir_error":
+            error(f"אי אפשר לפתוח את התיקייה:\n{m.get('message', '')}", self)
+
+    def go(self, path):
+        self.viewer.send(type="list_dir", path=path)
+
+    def up(self):
+        if self.parent_path:
+            self.go(self.parent_path)
+
+    def selected(self):
+        sel = self.listbox.curselection()
+        return self.entries[sel[0]] if sel else None
+
+    def join(self, name):
+        sep = "\\" if "\\" in (self.path or "") else "/"
+        return self.path.rstrip("\\/") + sep + name
+
+    def open_selected(self):
+        e = self.selected()
+        if not e:
+            return
+        if e["dir"]:
+            self.go(self.join(e["name"]))
+        elif self.mode == "browse":
+            self.download()
+
+    def choose(self):
+        if not self.path:
+            return
+        e = self.selected()
+        folder = self.join(e["name"]) if e and e["dir"] else self.path
+        cb = self.on_choose
+        self.close()
+        cb(folder)
+
+    def download(self):
+        e = self.selected()
+        if not e or e["dir"]:
+            warn("בחר קובץ מהרשימה.", self)
+            return
+        self.on_download(self.join(e["name"]))
+
+    def close(self):
+        if self.viewer.browser is self:
+            self.viewer.browser = None
+        self.destroy()
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 
 # ==========================================================================
@@ -264,6 +469,13 @@ class ViewerWindow(tk.Toplevel):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        global DND_OK
+        try:
+            from tkinterdnd2 import TkinterDnD
+            TkinterDnD._require(self)
+            DND_OK = True
+        except Exception:
+            DND_OK = False
         self.cfg = core.load_config()
         self.title(T(f"{APP_NAME} - שליטה מרחוק"))
         # Size the window for the screen's scaling (125% / 150% / 200% ...):
@@ -272,6 +484,7 @@ class App(tk.Tk):
             f = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
         except Exception:
             f = 1.0
+        self.scale = f
         w, h = int(640 * f), int(500 * f)
         w = min(w, int(self.winfo_screenwidth() * 0.95))
         h = min(h, int(self.winfo_screenheight() * 0.9))
@@ -777,6 +990,7 @@ class App(tk.Tk):
             on_message=lambda m: self.after(0, self._viewer_message, rid, m, holder),
             on_closed=lambda r: holder["w"].push_closed(r) if "w" in holder else None)
         sess.on_rects = lambda d: holder["w"].push_rects(d) if "w" in holder else sess.ack()
+        sess.caps = ["rects", "clipboard"]
         if wait["win"]:
             ttk.Button(wait["win"].winfo_children()[0], text=T("ביטול"), command=sess.cancel).pack(pady=(12, 0))
 

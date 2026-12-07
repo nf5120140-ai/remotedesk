@@ -6,7 +6,7 @@ python -m pip install -r requirements.txt pyinstaller || goto :err
 python -m PyInstaller --noconfirm --onefile --windowed --name RemoteDesk --icon icon.ico ^
   --hidden-import win32timezone --hidden-import servicemanager ^
   --hidden-import win32serviceutil --hidden-import win32ts --hidden-import win32profile ^
-  --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 ^
+  --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --collect-all tkinterdnd2 --hidden-import transfer ^
   app.py || goto :err
 set ISCC="%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if exist %ISCC% (

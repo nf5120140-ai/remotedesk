@@ -37,7 +37,7 @@ jobs:
           python -m PyInstaller --noconfirm --onefile --windowed --name RemoteDesk --icon icon.ico
           --hidden-import win32timezone --hidden-import servicemanager
           --hidden-import win32serviceutil --hidden-import win32ts --hidden-import win32profile
-          --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32
+          --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --collect-all tkinterdnd2 --hidden-import transfer
           app.py
 
       - name: Smoke test (imports inside the exe)
@@ -162,7 +162,7 @@ jobs:
           python -m PyInstaller --noconfirm --onefile --windowed --name RemoteDesk --icon icon.ico
           --hidden-import win32timezone --hidden-import servicemanager
           --hidden-import win32serviceutil --hidden-import win32ts --hidden-import win32profile
-          --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32
+          --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 --collect-all tkinterdnd2 --hidden-import transfer
           --hidden-import certifi
           app.py
 

@@ -71,6 +71,40 @@ time.sleep(1.5)
 p = POINT(); ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
 print("cursor after remote move:", p.x, p.y)
 
+# ---- files: folder list as SYSTEM, upload into a chosen folder, download back
+import queue as _q
+_msgs = _q.Queue()
+v.on_message = lambda m: (msgs.append(m), _msgs.put(m))
+def _wait(types, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            m = _msgs.get(timeout=0.5)
+        except _q.Empty:
+            continue
+        if m.get("type") in types:
+            return m
+    raise SystemExit(f"FAIL: no {types}")
+v.send(type="places")
+pl = _wait({"places"})
+print("remote places:", [(p["name"], p["path"]) for p in pl["items"]])
+target = pl["items"][0]["path"]
+v.send(type="list_dir", path=target)
+d = _wait({"dir"})
+print("list of", d["path"], ":", len(d["entries"]), "entries")
+src = OUT / "upload-test.txt"
+src.write_text("hello from CI " + str(time.time()), encoding="utf-8")
+v.send_file(str(src), folder=target)
+done = _wait({"file_done"})
+print("uploaded to:", done["path"])
+assert Path(done["path"]).read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
+v.download_dir = str(OUT / "downloads")
+v.send(type="get_file", path=done["path"])
+got = _wait({"download_done"})
+print("downloaded back to:", got["path"])
+assert Path(got["path"]).read_text(encoding="utf-8") == src.read_text(encoding="utf-8")
+Path(done["path"]).unlink()
+
 # wrong password must be rejected (session is busy, so use a 2nd host? just check busy)
 v2 = core.ViewerSession(cfg["server"], cfg["id"], "wrong", None, None, None)
 try:

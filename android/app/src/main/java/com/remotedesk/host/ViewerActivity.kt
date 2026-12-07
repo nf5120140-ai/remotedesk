@@ -173,6 +173,33 @@ class ViewerActivity : Activity() {
         @JavascriptInterface
         fun phoneId(): String = Config.formatId(cfg.id)
 
+        /** Text on the phone's clipboard (Android allows this only while the app is in front). */
+        @JavascriptInterface
+        fun getClipboard(): String {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            var text = ""
+            runOnUiThread {
+                try {
+                    val cm = getSystemService(android.content.ClipboardManager::class.java)
+                    val clip = cm.primaryClip
+                    if (clip != null && clip.itemCount > 0) text = clip.getItemAt(0).coerceToText(this@ViewerActivity).toString()
+                } catch (_: Exception) {}
+                latch.countDown()
+            }
+            latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            return text
+        }
+
+        @JavascriptInterface
+        fun setClipboard(text: String) {
+            runOnUiThread {
+                try {
+                    getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("RemoteDesk", text))
+                } catch (_: Exception) {}
+            }
+        }
+
         @JavascriptInterface
         fun phoneStatus(): String {
             val svc = HostService.instance

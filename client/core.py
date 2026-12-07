@@ -513,17 +513,18 @@ class FileReceiver:
         self.path = None
         self.remaining = 0
 
-    def begin(self, name, size):
+    def begin(self, name, size, folder=None):
         self.abort()
         size = int(size)
         if size < 0 or size > MAX_FILE:
             raise ValueError("file too big")
-        self.folder.mkdir(parents=True, exist_ok=True)
+        target = Path(folder) if folder and os.path.isdir(str(folder)) else self.folder
+        target.mkdir(parents=True, exist_ok=True)
         base = safe_filename(name)
-        path = self.folder / base
+        path = target / base
         stem, suf, n = path.stem, path.suffix, 1
         while path.exists():
-            path = self.folder / f"{stem} ({n}){suf}"
+            path = target / f"{stem} ({n}){suf}"
             n += 1
         self.path, self.remaining = path, size
         self.f = open(path, "wb")
@@ -580,6 +581,8 @@ class HostService(threading.Thread):
         self.cad_hook = cad_hook
         self.files = FileReceiver(download_dir or default_download_dir())
         self.injector = None
+        self.clip_sync = None
+        self.viewer_caps = []
         self.stop_flag = threading.Event()
         self.ws = None
         self.chan = None
@@ -790,6 +793,10 @@ class HostService(threading.Thread):
         if self.injector:
             self.injector.release_all()
         self.files.abort()
+        if self.clip_sync:
+            self.clip_sync.stop()
+            self.clip_sync = None
+        self.viewer_caps = []
         self.chan = None
         if was:
             self.on_session(False, "")
@@ -805,12 +812,52 @@ class HostService(threading.Thread):
             if self.streamer:
                 self.streamer.update_settings(m)
         elif t == "hello":
-            if self.streamer and "rects" in (m.get("caps") or []):
+            self.viewer_caps = list(m.get("caps") or [])
+            if self.streamer and "rects" in self.viewer_caps:
                 self.streamer.rects_ok = True
                 self.streamer.force = True
+            if "clipboard" in self.viewer_caps and self.clip_sync is None:
+                import transfer
+                chan = self.chan
+                self.clip_sync = transfer.ClipboardSync(
+                    lambda text: chan.send_json(type="clipboard", text=text))
+                self.clip_sync.start()
+        elif t == "clipboard":
+            if self.clip_sync:
+                self.desktop_hook()
+                self.clip_sync.receive(m.get("text", ""))
+        elif t == "places":
+            import transfer
+            try:
+                self.chan.send_json(type="places", items=transfer.places(),
+                                    default=str(self.files.folder))
+            except Exception as e:
+                self.chan.send_json(type="dir_error", message=str(e))
+        elif t == "list_dir":
+            import transfer
+            try:
+                self.chan.send_json(type="dir", **transfer.list_dir(m.get("path", "")))
+            except Exception as e:
+                self.chan.send_json(type="dir_error", path=m.get("path", ""), message=str(e))
+        elif t == "get_file":
+            import transfer
+            chan, src = self.chan, str(m.get("path", ""))
+
+            def upload():
+                try:
+                    if not os.path.isfile(src):
+                        raise FileNotFoundError(src)
+                    transfer.send_file(chan, src, MSG_FILE,
+                                       cancelled=lambda: self.chan is not chan)
+                except Exception as e:
+                    try:
+                        chan.send_json(type="get_file_error", path=src, message=str(e))
+                    except Exception:
+                        pass
+            threading.Thread(target=upload, daemon=True).start()
         elif t == "file_begin":
             try:
-                self.files.begin(m.get("name", "file"), m.get("size", 0))
+                self.files.begin(m.get("name", "file"), m.get("size", 0), m.get("dir"))
             except Exception as e:
                 self.chan.send_json(type="file_error", message=str(e))
         elif t == "file_end":
@@ -1027,6 +1074,9 @@ class ViewerSession(threading.Thread):
         self.chan = None
         self.closed = False
         self.on_rects = None          # set by viewers that can apply partial updates
+        self.caps = ["rects"]         # what this viewer understands (sent in "hello")
+        self.download = None          # FileReceiver for a file coming from the remote side
+        self.download_dir = None
         self.remote_name = ""
         self.file_lock = threading.Lock()
 
@@ -1079,8 +1129,9 @@ class ViewerSession(threading.Thread):
 
     def run(self):
         reason = "החיבור נסגר"
-        if self.on_rects:
-            self.send(type="hello", caps=["rects"])
+        caps = [c for c in self.caps if c != "rects" or self.on_rects]
+        if caps:
+            self.send(type="hello", caps=caps)
         try:
             for msg in self.ws:
                 if not isinstance(msg, (bytes, bytearray)):
@@ -1093,9 +1144,32 @@ class ViewerSession(threading.Thread):
                     self.on_frame(body)
                 elif kind == MSG_RECTS and self.on_rects:
                     self.on_rects(body)
+                elif kind == MSG_FILE:
+                    if self.download is not None:
+                        try:
+                            self.download.chunk(body)
+                        except OSError:
+                            self.download.abort()
+                            self.download = None
                 elif kind == MSG_JSON:
-                    if body.get("type") == "bye":
+                    t = body.get("type")
+                    if t == "bye":
                         reason = body.get("reason", reason)
+                    elif t == "file_begin":            # a download from the remote computer
+                        try:
+                            self.download = FileReceiver(self.download_dir or default_download_dir())
+                            self.download.begin(body.get("name", "file"), body.get("size", 0))
+                            self.on_message({"type": "download_start", "name": body.get("name"),
+                                             "size": body.get("size", 0)})
+                        except Exception as e:
+                            self.download = None
+                            self.on_message({"type": "get_file_error", "message": str(e)})
+                        continue
+                    elif t == "file_end" and self.download is not None:
+                        path = self.download.end()
+                        self.download = None
+                        self.on_message({"type": "download_done", "path": str(path)})
+                        continue
                     self.on_message(body)
         except ConnectionClosed:
             pass
@@ -1103,6 +1177,8 @@ class ViewerSession(threading.Thread):
             reason = str(e)
         finally:
             self.closed = True
+            if self.download is not None:
+                self.download.abort()
             self.on_closed(reason)
 
     def send(self, **m):
@@ -1115,12 +1191,15 @@ class ViewerSession(threading.Thread):
     def ack(self):
         self.send(type="ack")
 
-    def send_file(self, path, progress=None):
+    def send_file(self, path, progress=None, folder=None):
         """Blocking - run in a thread. progress(sent, total)."""
         path = Path(path)
         total = path.stat().st_size
         with self.file_lock:
-            self.send(type="file_begin", name=path.name, size=total)
+            begin = {"type": "file_begin", "name": path.name, "size": total}
+            if folder:
+                begin["dir"] = folder
+            self.send(**begin)
             sent = 0
             with open(path, "rb") as f:
                 while not self.closed:

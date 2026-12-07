@@ -60,6 +60,11 @@
   #waiting { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.6); align-items: center;
     justify-content: center; padding: 16px; z-index: 5; }
   #waiting .card { text-align: center; }
+  .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.6); align-items: center;
+    justify-content: center; padding: 16px; z-index: 6; }
+  .f-item { padding: 11px 12px; border-bottom: 1px solid var(--border); cursor: pointer; font-size: 15px; }
+  .f-item:active, .f-item.sel { background: var(--bg); }
+  #places button { border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 999px; padding: 7px 12px; font-size: 14px; }
   #code { direction: ltr; font: 700 40px ui-monospace, Menlo, Consolas, monospace; color: var(--red); margin: 10px 0; }
   .hint { color: var(--muted); font-size: 13px; text-align: center; margin-top: 18px; line-height: 1.5; }
 
@@ -113,6 +118,20 @@
     </form>
     <div class="hint" id="hint">החיבור מוצפן מקצה לקצה 🔒<br>
       להוספה למסך הבית: בתפריט הדפדפן ← "הוסף למסך הבית"</div>
+  </div>
+</div>
+
+<div id="folders" class="modal">
+  <div class="card" style="max-width:520px;display:flex;flex-direction:column;max-height:86vh">
+    <h2 style="margin:0 0 10px;font-size:18px">לאן לשמור במחשב המרוחק?</h2>
+    <div id="places" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+    <div style="display:flex;gap:8px;align-items:center;margin:10px 0 6px">
+      <button id="f-up" class="secondary" type="button" style="width:auto;margin:0;padding:8px 12px">⬆ למעלה</button>
+      <div id="f-path" style="direction:ltr;font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:right"></div>
+    </div>
+    <div id="f-list" style="overflow:auto;flex:1;min-height:120px;border:1px solid var(--border);border-radius:10px"></div>
+    <button id="f-here" class="primary" type="button">✔ שמור כאן</button>
+    <button id="f-cancel" class="secondary" type="button">ביטול</button>
   </div>
 </div>
 
@@ -173,7 +192,7 @@
     <span id="status"></span>
   </div>
   <textarea id="kbd" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
-  <input id="file" type="file" hidden>
+  <input id="file" type="file" multiple hidden>
 </div>
 
 <script>
@@ -427,7 +446,7 @@ async function start(id, opts) {
   $("pw").value = "";
   if (opts.remember || opts.method === "trust") saveComputer(id, { name: savedAll()[id]?.name || s.remoteName || fmt(id) });
   session = s; session.hostId = id;
-  s.send({ type: "hello", caps: ["rects"] });
+  s.send({ type: "hello", caps: ["rects", "clipboard"] });
   // remember how we got in (memory only) so a dropped connection can resume by itself
   session.resume = opts.method === "request" ? null : { method: opts.method, password: opts.password, trustKey: opts.trustKey };
   startSession();
@@ -552,6 +571,10 @@ function onMessage(m) {
     }
     sel.value = m.monitor || 1;
     $("status").textContent = `\u200E${m.width}×${m.height} 🔒`;
+  } else if (m.type === "places" || m.type === "dir" || m.type === "dir_error") {
+    onFolderMessage(m);
+  } else if (m.type === "clipboard") {
+    setLocalClipboard(m.text || "");
   } else if (m.type === "trust_grant") {
     if (session && session.hostId) {
       saveComputer(session.hostId, { key: m.key, name: savedAll()[session.hostId]?.name || m.host_name || fmt(session.hostId) });
@@ -591,7 +614,7 @@ async function reconnect(id, how, reason, attempt) {
   }
   updates = [];
   toast("✅ מחובר שוב", 1500);
-  s.send({ type: "hello", caps: ["rects"] });
+  s.send({ type: "hello", caps: ["rects", "clipboard"] });
   const [q, w] = $("b-quality").value.split(",").map(Number);
   s.send({ type: "settings", quality: q, max_width: w });
 }
@@ -860,18 +883,105 @@ $("b-help").onclick = () => alert(
 
 // ---- file upload
 $("b-file").onclick = () => $("file").click();
-$("file").onchange = async (e) => {
-  const f = e.target.files[0]; e.target.value = "";
-  if (!f || !session) return;
-  send({ type: "file_begin", name: f.name, size: f.size });
-  for (let off = 0; off < f.size; off += FILE_CHUNK) {
+// ---- files: choose a folder on the remote computer, then send
+let lastRemoteDir = null, folderState = null;
+async function sendFiles(files, folder) {
+  for (const f of files) {
     if (!session) return;
-    const buf = await f.slice(off, off + FILE_CHUNK).arrayBuffer();
-    await session.sendRaw(MSG_FILE, buf);
-    toast(`שולח ${f.name}... ${Math.round(Math.min(100, (off + buf.byteLength) * 100 / f.size))}%`, 5000);
+    const begin = { type: "file_begin", name: f.name, size: f.size };
+    if (folder) begin.dir = folder;
+    send(begin);
+    for (let off = 0; off < f.size; off += FILE_CHUNK) {
+      if (!session) return;
+      const buf = await f.slice(off, off + FILE_CHUNK).arrayBuffer();
+      await session.sendRaw(MSG_FILE, buf);
+      toast(`שולח ${f.name}... ${Math.round(Math.min(100, (off + buf.byteLength) * 100 / f.size))}%`, 5000);
+    }
+    send({ type: "file_end" });
   }
-  send({ type: "file_end" });
+}
+function chooseFolder(files) {
+  folderState = { files, path: null, parent: null, gotReply: false };
+  $("places").innerHTML = ""; $("f-list").innerHTML = "טוען..."; $("f-path").textContent = "";
+  $("folders").style.display = "flex";
+  send({ type: "places" });
+  const st = folderState;
+  setTimeout(() => {          // old remote version / phone: no folder browsing
+    if (folderState === st && !st.gotReply) {
+      closeFolders(); toast("המחשב המרוחק לא תומך בבחירת תיקייה - נשמר בתיקיית ברירת המחדל", 4000);
+      sendFiles(st.files, null);
+    }
+  }, 5000);
+}
+function closeFolders() { $("folders").style.display = "none"; folderState = null; }
+function joinPath(dir, name) { const sep = dir.includes("\\") ? "\\" : "/"; return dir.replace(/[\\/]+$/, "") + sep + name; }
+function onFolderMessage(m) {
+  if (!folderState) return;
+  folderState.gotReply = true;
+  if (m.type === "places") {
+    const box = $("places"); box.innerHTML = "";
+    for (const p of m.items || []) {
+      const b = document.createElement("button"); b.type = "button"; b.textContent = p.name;
+      b.onclick = () => send({ type: "list_dir", path: p.path }); box.appendChild(b);
+    }
+    const start = lastRemoteDir || (m.items && m.items[0] && m.items[0].path) || m.default;
+    if (start) send({ type: "list_dir", path: start });
+  } else if (m.type === "dir") {
+    folderState.path = m.path; folderState.parent = m.parent;
+    $("f-path").textContent = m.path;
+    const list = $("f-list"); list.innerHTML = "";
+    const dirs = (m.entries || []).filter((e) => e.dir);
+    if (!dirs.length) list.innerHTML = '<div class="f-item" style="color:var(--muted)">אין תיקיות כאן - אפשר לשמור כאן</div>';
+    for (const e of dirs) {
+      const d = document.createElement("div"); d.className = "f-item"; d.textContent = "📁  " + e.name;
+      d.onclick = () => send({ type: "list_dir", path: joinPath(m.path, e.name) });
+      list.appendChild(d);
+    }
+  } else if (m.type === "dir_error") {
+    toast("אי אפשר לפתוח את התיקייה", 2500);
+  }
+}
+$("f-up").onclick = () => { if (folderState && folderState.parent) send({ type: "list_dir", path: folderState.parent }); };
+$("f-here").onclick = () => {
+  if (!folderState || !folderState.path) return;
+  const { files, path } = folderState; lastRemoteDir = path; closeFolders(); sendFiles(files, path);
 };
+$("f-cancel").onclick = closeFolders;
+$("b-file").onclick = () => $("file").click();
+$("file").onchange = (e) => {
+  const files = [...e.target.files]; e.target.value = "";
+  if (files.length && session) chooseFolder(files);
+};
+// drag files from this computer onto the remote screen (computer browsers)
+canvas.addEventListener("dragover", (e) => { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+canvas.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const files = [...(e.dataTransfer.files || [])];
+  if (files.length && session) sendFiles(files, lastRemoteDir);
+});
+
+// ---- clipboard: copy on one side, paste on the other
+let lastClip = null, pendingClip = null;
+async function setLocalClipboard(text) {
+  lastClip = text;
+  if (window.RemoteDeskApp && window.RemoteDeskApp.setClipboard) { window.RemoteDeskApp.setClipboard(text); return; }
+  try { await navigator.clipboard.writeText(text); }
+  catch { pendingClip = text; }      // the browser needs a tap first
+}
+document.addEventListener("pointerdown", () => {
+  if (pendingClip !== null) { const t = pendingClip; pendingClip = null; navigator.clipboard.writeText(t).catch(() => {}); }
+}, true);
+async function checkLocalClipboard() {
+  if (!session || document.visibilityState !== "visible") return;
+  let t = null;
+  try {
+    if (window.RemoteDeskApp && window.RemoteDeskApp.getClipboard) t = window.RemoteDeskApp.getClipboard();
+    else if (navigator.clipboard && navigator.clipboard.readText) t = await navigator.clipboard.readText();
+  } catch { return; }
+  if (t && t !== lastClip && t.length <= 1000000) { lastClip = t; send({ type: "clipboard", text: t }); }
+}
+setInterval(() => { if (window.RemoteDeskApp) checkLocalClipboard(); }, 1000);
+window.addEventListener("focus", checkLocalClipboard);
 
 // keep the screen awake during a session
 let wakeLock = null;

@@ -501,6 +501,18 @@ class HostService : Service() {
                 force = true
             }
             "file_begin" -> fileBegin(m.optString("name", "file"), m.optLong("size", 0))
+            "hello" -> {}
+            "clipboard" -> {
+                // text copied on the controlling computer -> paste here
+                val text = m.optString("text", "").take(1_000_000)
+                main.post {
+                    try {
+                        getSystemService(android.content.ClipboardManager::class.java)
+                            .setPrimaryClip(android.content.ClipData.newPlainText("RemoteDesk", text))
+                    } catch (_: Exception) {}
+                }
+            }
+            "places", "list_dir", "get_file" -> {}   // not on the phone: viewer falls back to Download/RemoteDesk
             "file_end" -> fileEnd()
             else -> {
                 val w = screenW
