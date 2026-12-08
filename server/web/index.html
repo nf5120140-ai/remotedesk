@@ -80,6 +80,15 @@
   .bar button.on { background: var(--key-on); }
   #keys { display: none; direction: ltr; padding-bottom: 6px; }
   #keys.show { display: flex; }
+  #wheel { display: none; position: absolute; left: 6px; top: 50%; transform: translateY(-50%); width: 46px;
+    height: 58%; max-height: 360px; border-radius: 23px; background: rgba(29,31,35,.72); border: 1px solid rgba(255,255,255,.25);
+    flex-direction: column; align-items: center; justify-content: space-between; touch-action: none; user-select: none;
+    color: #fff; font-size: 16px; z-index: 3; }
+  #wheel.show { display: flex; }
+  #wheel .wh-top, #wheel .wh-bot { padding: 12px 0; width: 100%; text-align: center; }
+  #wheel .wh-grip { flex: 1; width: 6px; margin: 4px 0; border-radius: 3px;
+    background: repeating-linear-gradient(to bottom, rgba(255,255,255,.55) 0 3px, transparent 3px 9px); }
+  #wheel.active { background: rgba(198,40,40,.8); }
   #toast { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,.8);
     color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 14px; pointer-events: none;
     opacity: 0; transition: opacity .2s; white-space: nowrap; max-width: 92%; overflow: hidden; text-overflow: ellipsis; }
@@ -147,6 +156,7 @@
 <div id="session">
   <div id="wrap">
     <canvas id="screen"></canvas>
+    <div id="wheel" title="גלגלת"><div class="wh-top">▲</div><div class="wh-grip"></div><div class="wh-bot">▼</div></div>
     <div id="toast"></div>
   </div>
   <div id="keys" class="bar">
@@ -178,6 +188,7 @@
     <button id="b-kbd" title="מקלדת">⌨️</button>
     <button id="b-keys" title="מקשים מיוחדים">Ctrl/Esc</button>
     <button id="b-mode" title="מצב מגע">👆 מגע ישיר</button>
+    <button id="b-wheel" title="גלגלת">🖱 גלגלת</button>
     <button id="b-cad">Ctrl+Alt+Del</button>
     <button id="b-file">📁 שלח קובץ</button>
     <select id="b-quality" title="איכות">
@@ -632,7 +643,7 @@ function startSession() {
   view = { zoom: 1, ox: 0, oy: 0 };
   setMode(mode, false);
   resize();
-  toast(mode === "direct" ? "נגיעה = לחיצה · לחיצה ארוכה = לחצן ימני · שתי אצבעות = זום" :
+  toast(mode === "direct" ? "נגיעה = לחיצה · לחיצה ארוכה = לחצן ימני · שתי אצבעות = גלילה · צביטה = זום" :
                             "גרור = הזזת סמן · נגיעה = לחיצה · שתי אצבעות = גלילה", 3500);
   try { screen.orientation && screen.orientation.unlock && screen.orientation.unlock(); } catch {}
 }
@@ -678,7 +689,7 @@ function setMode(m, announce = true) {
   $("b-mode").textContent = m === "direct" ? "👆 מגע ישיר" : "🖱️ משטח מגע";
   if (m === "touchpad") view = { zoom: 1, ox: 0, oy: 0 };
   draw();
-  if (announce) toast(m === "direct" ? "מגע ישיר: נגיעה = לחיצה במקום, לחיצה ארוכה = לחצן ימני, שתי אצבעות = זום" :
+  if (announce) toast(m === "direct" ? "מגע ישיר: נגיעה = לחיצה במקום, לחיצה ארוכה = לחצן ימני, שתי אצבעות = גלילה, צביטה = זום" :
                                        "משטח מגע: גרור להזזת הסמן, נגיעה = לחיצה, שתי אצבעות = גלילה / לחצן ימני", 3500);
 }
 $("b-mode").onclick = () => setMode(mode === "direct" ? "touchpad" : "direct");
@@ -708,6 +719,7 @@ canvas.addEventListener("touchstart", (e) => {
       kind: "two", multi: true, t2: performance.now(), moved2: false,
       d0: Math.hypot(a.x - b.x, a.y - b.y), c0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
       zoom0: view.zoom, ox0: view.ox, oy0: view.oy, scrollAcc: 0, lastCy: (a.y + b.y) / 2,
+      twoMode: null, scrollAt: null,
     });
   }
 }, { passive: false });
@@ -741,7 +753,20 @@ canvas.addEventListener("touchmove", (e) => {
     const a = pt(ts[0]), b = pt(ts[1]);
     const d = Math.hypot(a.x - b.x, a.y - b.y), c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     if (Math.abs(d - g.d0) > 10 || Math.hypot(c.x - g.c0.x, c.y - g.c0.y) > 10) g.moved2 = true;
-    if (mode === "direct") {
+    // decide once per gesture: pinch = zoom, fingers moving together = scroll (or pan when zoomed)
+    if (mode === "direct" && !g.twoMode) {
+      if (Math.abs(d - g.d0) > 28) g.twoMode = "zoom";
+      else if (Math.hypot(c.x - g.c0.x, c.y - g.c0.y) > 14) g.twoMode = view.zoom > 1.01 ? "zoom" : "scroll";
+    }
+    if (mode === "direct" && g.twoMode === "scroll") {
+      g.scrollAcc += c.y - g.lastCy; g.lastCy = c.y;
+      while (Math.abs(g.scrollAcc) >= 22) {
+        const dir = g.scrollAcc > 0 ? 1 : -1;      // fingers down = content moves down = wheel up
+        if (!g.scrollAt) { g.scrollAt = toRemote(g.c0.x, g.c0.y); if (inside(g.scrollAt)) moveTo(g.scrollAt, true); }
+        send({ type: "scroll", dy: dir });
+        g.scrollAcc -= dir * 22;
+      }
+    } else if (mode === "direct" && g.twoMode === "zoom") {
       // pinch zoom around the fingers + two-finger pan
       const z = Math.max(1, Math.min(6, g.zoom0 * d / g.d0));
       const r = canvas.getBoundingClientRect();
@@ -797,6 +822,39 @@ canvas.addEventListener("mousedown", (e) => {
 canvas.addEventListener("mouseup", (e) => send({ type: "button", b: ["left", "middle", "right"][e.button] || "left", down: false }));
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 canvas.addEventListener("wheel", (e) => { e.preventDefault(); send({ type: "scroll", dy: e.deltaY < 0 ? 1 : -1 }); }, { passive: false });
+
+// ---- on-screen wheel: drag up/down like a mouse wheel, tap ▲ / ▼ for steps
+(() => {
+  const w = $("wheel");
+  let lastY = null, acc = 0, startY = 0, moved = false;
+  const show = (on) => { w.classList.toggle("show", on); $("b-wheel").classList.toggle("on", on); store("wheel", on); };
+  show(store("wheel") === true);
+  $("b-wheel").onclick = () => show(!w.classList.contains("show"));
+  w.addEventListener("touchstart", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    lastY = startY = e.touches[0].clientY; acc = 0; moved = false; w.classList.add("active");
+  }, { passive: false });
+  w.addEventListener("touchmove", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const y = e.touches[0].clientY;
+    acc += y - lastY; lastY = y;
+    if (Math.abs(y - startY) > 6) moved = true;
+    while (Math.abs(acc) >= 18) {
+      const dir = acc > 0 ? 1 : -1;     // finger down = like rolling the wheel toward you = page moves down
+      send({ type: "scroll", dy: -dir });
+      acc -= dir * 18;
+      navigator.vibrate && navigator.vibrate(5);
+    }
+  }, { passive: false });
+  w.addEventListener("touchend", (e) => {
+    e.preventDefault(); e.stopPropagation(); w.classList.remove("active");
+    if (!moved) {                        // a tap: top half = up, bottom half = down
+      const r = w.getBoundingClientRect();
+      send({ type: "scroll", dy: startY < r.top + r.height / 2 ? 3 : -3 });
+    }
+  }, { passive: false });
+  w.addEventListener("wheel", (e) => { e.preventDefault(); send({ type: "scroll", dy: e.deltaY < 0 ? 1 : -1 }); }, { passive: false });
+})();
 
 // =====================================================================
 // Input: keyboard
@@ -877,7 +935,7 @@ $("b-full").onclick = () => {
 };
 $("b-exit").onclick = () => { if (confirm("לנתק את החיבור?")) endSession(); };
 $("b-help").onclick = () => alert(
-  "👆 מגע ישיר:\n• נגיעה = לחיצה במקום\n• לחיצה ארוכה = לחצן ימני\n• גרירה באצבע אחת = גרירה עם העכבר\n• שתי אצבעות = זום והזזת התצוגה\n• נגיעה בשתי אצבעות = לחצן ימני\n\n" +
+  "👆 מגע ישיר:\n• נגיעה = לחיצה במקום\n• לחיצה ארוכה = לחצן ימני\n• גרירה באצבע אחת = גרירה עם העכבר\n• שתי אצבעות למעלה/למטה = גלילה\n• צביטה (קירוב/הרחקה) = זום\n• 🖱 גלגלת: פס בצד המסך - גוררים עליו כמו גלגלת\n• נגיעה בשתי אצבעות = לחצן ימני\n\n" +
   "🖱️ משטח מגע:\n• גרירה = הזזת הסמן\n• נגיעה = לחיצה\n• לחיצה ארוכה ואז גרירה = גרירה עם העכבר\n• שתי אצבעות למעלה/למטה = גלילה\n• נגיעה בשתי אצבעות = לחצן ימני\n\n" +
   "⌨️ פותח את מקלדת הטלפון (כולל עברית)\nCtrl/Esc: מקשים מיוחדים. Ctrl, Alt, Shift ו-Win נשארים לחוצים עד המקש הבא (למשל Ctrl ואז c = העתק).");
 
