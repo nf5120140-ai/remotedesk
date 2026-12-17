@@ -173,6 +173,16 @@ class ViewerActivity : Activity() {
         @JavascriptInterface
         fun phoneId(): String = Config.formatId(cfg.id)
 
+        @JavascriptInterface
+        fun getAccount(): String = cfg.account
+
+        @JavascriptInterface
+        fun setAccount(token: String) {
+            if (!Regex("[0-9a-f]{64}").matches(token)) return
+            cfg.account = token
+            HostService.instance?.reconnect()
+        }
+
         /** Text on the phone's clipboard (Android allows this only while the app is in front). */
         @JavascriptInterface
         fun getClipboard(): String {

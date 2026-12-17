@@ -88,6 +88,7 @@ class HostService : Service() {
     private var backoff = 1000L
     private var serverIdx = 0
     private var registered = false
+    private var accountNeeded = false
     @Volatile private var chan: SecureChannel? = null
     private var pendingNonce: String? = null
     private var peerIp = "?"
@@ -179,7 +180,8 @@ class HostService : Service() {
     fun reconnect() {
         exec.execute {
             endSession()
-            ws?.cancel()
+            backoff = 1000L
+            if (ws == null) connect() else ws?.cancel()
         }
     }
 
@@ -244,7 +246,7 @@ class HostService : Service() {
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send(JSONObject().put("type", "register").put("id", cfg.id)
-                    .put("secret", cfg.secret).toString())
+                    .put("secret", cfg.secret).put("account", cfg.account).toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -275,7 +277,8 @@ class HostService : Service() {
         if (!registered) serverIdx++          // this address failed - try the next alias
         endSession()
         if (stopped) return
-        status("לא מחובר לשרת - מנסה שוב...", false)
+        status(if (accountNeeded) "נדרשת הרשמה עם מייל - במסך הפתיחה של האפליקציה" else "לא מחובר לשרת - מנסה שוב...", false)
+        accountNeeded = false
         val delay = backoff
         backoff = minOf(backoff * 2, 30_000L)
         main.postDelayed({ exec.execute { if (ws == null) connect() } }, delay)
@@ -297,6 +300,10 @@ class HostService : Service() {
                 if (m.optString("code") == "id_taken") {
                     cfg.id = Config.newId()
                     cfg.clearPassword()
+                }
+                if (m.optString("code") == "account_required") {
+                    backoff = 60_000L
+                    accountNeeded = true
                 }
                 ws?.cancel()
             }

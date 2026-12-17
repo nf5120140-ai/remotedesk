@@ -472,7 +472,7 @@ def run_agent():
             mtime[0] = m
             new = core.load_config()
             old = host[0].cfg
-            if any(new.get(k) != old.get(k) for k in ("server", "key", "key_id", "id")):
+            if any(new.get(k) != old.get(k) for k in ("server", "key", "key_id", "id", "account")):
                 host[0].stop()
                 host[0] = make_host()
 

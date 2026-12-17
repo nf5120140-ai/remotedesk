@@ -185,3 +185,12 @@ docker run -d --restart always --network host caddy caddy reverse-proxy --from r
 | `client/build_windows.bat` | בניית התוכנה ותוכנת ההתקנה ב-Windows |
 | `client/installer/RemoteDesk.iss` | אשף ההתקנה בעברית (Inno Setup) |
 | `.github/workflows/build-windows.yml` | בנייה אוטומטית ב-GitHub |
+
+## הרשמה עם מייל
+
+כל משתמש נרשם לבד: מקליד כתובת מייל, מקבל קוד חד-פעמי ומקליד אותו. במחשב - בחלון שנפתח או בלשונית "הגדרות"; בטלפון ובדפדפן - במסך הפתיחה.
+
+הגדרות השרת (Render ← Environment):
+
+* `REQUIRE_ACCOUNT=1` - רק מכשירים רשומים יכולים להתחבר. **להפעיל רק אחרי שכל המחשבים התעדכנו ונרשמו**, כי גרסה ישנה לא יודעת להירשם ותתנתק.
+* `DIAG_PASSWORD` - מפעיל את דף האבחון `/diag/<מספר>`, עם סיסמה.

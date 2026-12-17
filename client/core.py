@@ -126,6 +126,17 @@ ERRORS = {
 }
 
 APPROVAL_TIMEOUT = 45
+ERRORS["account_required"] = "כדי להשתמש ב-RemoteDesk יש להירשם עם כתובת מייל (בלשונית הגדרות)"
+
+ACCOUNT_ERRORS = {
+    "email_bad": "כתובת המייל לא תקינה",
+    "rate": "יותר מדי בקשות. נסה שוב מאוחר יותר",
+    "blocked": "החשבון הזה חסום. פנה לתמיכה",
+    "code_bad": "הקוד שגוי",
+    "code_expired": "הקוד פג תוקף. בקש קוד חדש",
+    "code_locked": "יותר מדי ניסיונות שגויים. בקש קוד חדש",
+    "send_failed": "שליחת המייל נכשלה. נסה שוב בעוד כמה דקות",
+}
 
 
 def explain_connection_error(e):
@@ -217,6 +228,8 @@ def load_config():
         "secret": secrets.token_hex(32),
         "key": "",
         "key_id": "",
+        "account": "",      # registration token of this computer (see register_*)
+        "account_email": "",
         "quality": 60,
         "max_width": 1600,
         "fps": 15,
@@ -638,11 +651,16 @@ class HostService(threading.Thread):
                                 open_timeout=10, ping_interval=20, ping_timeout=40) as ws:
                     self.ws = ws
                     ws.send(json.dumps({"type": "register", "id": self.cfg["id"],
-                                        "secret": self.cfg["secret"]}))
+                                        "secret": self.cfg["secret"],
+                                        "account": self.cfg.get("account", "")}))
                     reply = json.loads(ws.recv(timeout=15))
                     if reply.get("type") != "registered":
                         if reply.get("code") == "duplicate":
                             self.on_status("RemoteDesk פועל פעמיים במחשב הזה. סגור עותקים ישנים או הפעל מחדש את המחשב", False)
+                            self.stop_flag.wait(60)
+                            continue
+                        if reply.get("code") == "account_required":
+                            self.on_status("נדרשת הרשמה עם מייל - לחץ \"הרשמה\" בלשונית הגדרות", False)
                             self.stop_flag.wait(60)
                             continue
                         if reply.get("code") == "id_taken":
@@ -1054,6 +1072,18 @@ class AuthError(Exception):
         self.code = code
 
 
+def account_request(server, action, **fields):
+    """Registration by email: action "start" sends a code, "verify" trades the
+    code for this computer's token. Raises AuthError with a Hebrew message."""
+    with connect_relay(server, open_timeout=10) as ws:
+        ws.send(json.dumps({"type": "account", "action": action, **fields}))
+        r = json.loads(ws.recv(timeout=30))
+    if r.get("type") != "account" or not r.get("ok"):
+        code = r.get("error") or "server"
+        raise AuthError(ACCOUNT_ERRORS.get(code, "ההרשמה לא זמינה כרגע. נסה שוב בעוד כמה דקות"), code)
+    return r
+
+
 def _err(reply, default="refused"):
     code = reply.get("code") or default
     return AuthError(ERRORS.get(code, reply.get("message") or ERRORS[default]), code)
@@ -1079,6 +1109,7 @@ class ViewerSession(threading.Thread):
         self.download_dir = None
         self.remote_name = ""
         self.file_lock = threading.Lock()
+        self.account = ""             # registration token of this computer
 
     def handshake(self, method="password", trust_key=None, remember=False,
                   device_id="", device_name="", on_code=None):
@@ -1089,7 +1120,7 @@ class ViewerSession(threading.Thread):
         self.ws = connect_relay(self.server, max_size=16 * 1024 * 1024, open_timeout=10,
                              ping_interval=20, ping_timeout=40)
         ws = self.ws
-        ws.send(json.dumps({"type": "connect", "id": self.host_id}))
+        ws.send(json.dumps({"type": "connect", "id": self.host_id, "account": self.account}))
         r = json.loads(ws.recv(timeout=15))
         if r.get("type") != "connected":
             raise _err(r)

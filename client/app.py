@@ -611,6 +611,14 @@ class App(tk.Tk):
         ttk.Entry(box4, textvariable=self.server_var, width=40).pack(side="right", padx=6)
         ttk.Button(box4, text=T("החל"), command=self.save_server).pack(side="right")
 
+        box7 = ttk.Frame(tab_settings)
+        box7.pack(fill="x", pady=(14, 0))
+        self.account_label = ttk.Label(box7, text="")
+        self.account_label.pack(side="right")
+        self.account_btn = ttk.Button(box7, text="", command=self.register)
+        self.account_btn.pack(side="right", padx=6)
+        self.refresh_account()
+
         box5 = ttk.Frame(tab_settings)
         box5.pack(fill="x", pady=(14, 0))
         self.version_label = ttk.Label(box5, text=T(f"גרסה {updater.VERSION}"), foreground="gray")
@@ -625,6 +633,8 @@ class App(tk.Tk):
         self.refresh_mode()
         self.after(1000, self.poll_service)
         self.protocol("WM_DELETE_WINDOW", self.on_exit)
+        if not self.cfg.get("account"):
+            self.after(800, self.register)
 
     # ---------------------------------------------------------------- modes
     def refresh_mode(self):
@@ -903,6 +913,95 @@ class App(tk.Tk):
             core.save_config(self.cfg)
             self.refresh_lists()
 
+    # ---------------------------------------------------------------- registration
+    def refresh_account(self):
+        email = self.cfg.get("account_email", "") if self.cfg.get("account") else ""
+        self.account_label.config(text=T(f"רשום: {email}" if email else "המחשב הזה עוד לא נרשם"))
+        self.account_btn.config(text=T("הירשם עם מייל אחר" if email else "הרשמה"))
+
+    def register(self):
+        """Register this computer: email address -> one-time code -> done."""
+        if getattr(self, "reg_win", None) is not None and self.reg_win.winfo_exists():
+            self.reg_win.lift()
+            return
+        d = self.reg_win = tk.Toplevel(self)
+        d.title(T("הרשמה ל-RemoteDesk"))
+        d.resizable(False, False)
+        d.transient(self)
+        f = ttk.Frame(d, padding=18)
+        f.pack(fill="both")
+        ttk.Label(f, text=T("הרשמה ל-RemoteDesk"), font=(FONT, 13, "bold")).pack(anchor="e")
+        hint = ttk.Label(f, text=T("הקלד את כתובת המייל שלך, ונשלח אליה קוד בן 6 ספרות."),
+                         wraplength=360, justify="right")
+        hint.pack(anchor="e", pady=(8, 8))
+        var = tk.StringVar()
+        entry = ttk.Entry(f, textvariable=var, width=34, font=(FONT, 12))
+        entry.pack(anchor="e")
+        entry.focus_set()
+        msg = ttk.Label(f, text="", foreground="#c62828", wraplength=360, justify="right")
+        msg.pack(anchor="e", pady=(6, 0))
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(10, 0))
+        st = {"email": ""}
+
+        def ask_email():
+            st["email"] = ""
+            var.set("")
+            msg.config(text="")
+            hint.config(text=T("הקלד את כתובת המייל שלך, ונשלח אליה קוד בן 6 ספרות."))
+            go.config(text=T("שלח לי קוד"))
+            back.pack_forget()
+
+        def done(r, e):
+            if not d.winfo_exists():
+                return
+            go.config(state="normal")
+            if e is not None:
+                msg.config(text=T(str(e) if isinstance(e, core.AuthError) else core.explain_connection_error(e)))
+                return
+            msg.config(text="")
+            if not st["email"]:
+                st["email"] = var.get().strip()
+                var.set("")
+                hint.config(text=T(f"שלחנו קוד אל {st['email']}. הקלד אותו כאן (כדאי לבדוק גם בדואר הזבל)."))
+                go.config(text=T("אישור"))
+                back.pack(side="right", padx=2)
+                entry.focus_set()
+                return
+            self.reload_cfg()
+            self.cfg["account"], self.cfg["account_email"] = r["token"], r.get("email", st["email"])
+            core.save_config(self.cfg)          # the service notices the change by itself
+            self.refresh_account()
+            if not self.service_mode:
+                self.start_host()
+            d.destroy()
+            info("ההרשמה הושלמה.")
+
+        def submit(_e=None):
+            v = var.get().strip()
+            if not v or str(go.cget("state")) == "disabled":
+                return
+            go.config(state="disabled")
+            msg.config(text="")
+            server, email, name = self.cfg["server"], st["email"], self.cfg.get("device_name", "")
+
+            def work():
+                try:
+                    if email:
+                        r = core.account_request(server, "verify", email=email, code=v, device=name, source="windows")
+                    else:
+                        r = core.account_request(server, "start", email=v)
+                    self.after(0, done, r, None)
+                except Exception as e:
+                    self.after(0, done, None, e)
+            threading.Thread(target=work, daemon=True).start()
+
+        go = ttk.Button(b, text=T("שלח לי קוד"), command=submit)
+        go.pack(side="right", padx=2)
+        back = ttk.Button(b, text=T("מייל אחר / קוד חדש"), command=ask_email)
+        ttk.Button(b, text=T("לא עכשיו"), command=d.destroy).pack(side="left", padx=2)
+        entry.bind("<Return>", submit)
+
     def save_name(self):
         self.reload_cfg()
         self.cfg["device_name"] = self.name_var.get().strip()[:60] or "Computer"
@@ -991,6 +1090,7 @@ class App(tk.Tk):
             on_closed=lambda r: holder["w"].push_closed(r) if "w" in holder else None)
         sess.on_rects = lambda d: holder["w"].push_rects(d) if "w" in holder else sess.ack()
         sess.caps = ["rects", "clipboard"]
+        sess.account = self.cfg.get("account", "")
         if wait["win"]:
             ttk.Button(wait["win"].winfo_children()[0], text=T("ביטול"), command=sess.cancel).pack(pady=(12, 0))
 
@@ -1022,6 +1122,9 @@ class App(tk.Tk):
                 core.save_config(self.cfg)
                 self.refresh_lists()
             self.ask_how_to_connect(rid, "ההרשאה למחשב הזה בוטלה. התחבר שוב עם סיסמה או בקש אישור.")
+            return
+        if code == "account_required":
+            self.register()
             return
         error(f"החיבור נכשל:\n{err}")
 
