@@ -1,6 +1,9 @@
 """
 Automatic updates from GitHub Releases.
 
+* Releases are published to a separate public repository that holds only the
+  built files, so the source repository can be private. The old location is
+  still checked as a fallback.
 * The build (CI) stamps the version into version.py and publishes
   RemoteDesk.exe + RemoteDesk.exe.sha256 to a release.
 * With the system service installed, the SERVICE updates itself (no user
@@ -25,8 +28,8 @@ try:
 except ImportError:
     ASSET = "RemoteDesk.exe"
 
-REPO = "nf5120140-ai/remotedesk"
-API = f"https://api.github.com/repos/{REPO}/releases/latest"
+REPOS = ("nf5120140-ai/remotedesk-releases",   # public, built files only
+         "nf5120140-ai/remotedesk")            # source repo (fallback while public)
 EXE_NAME = ASSET
 UA = {"User-Agent": "RemoteDesk-Updater", "Accept": "application/vnd.github+json"}
 
@@ -52,9 +55,8 @@ def _get(url, timeout=30):
         return r.read()
 
 
-def check():
-    """Returns (version, exe_url, sha_url) if a newer release exists, else None."""
-    data = json.loads(_get(API))
+def _newer_in(repo):
+    data = json.loads(_get(f"https://api.github.com/repos/{repo}/releases/latest"))
     latest = data.get("tag_name", "")
     if parse(latest) <= parse(VERSION):
         return None
@@ -62,6 +64,26 @@ def check():
     if EXE_NAME not in assets or EXE_NAME + ".sha256" not in assets:
         return None
     return latest.lstrip("v"), assets[EXE_NAME], assets[EXE_NAME + ".sha256"]
+
+
+def check():
+    """Returns (version, exe_url, sha_url) of the newest release that is newer
+    than this build, else None. One unreachable location is fine; raises only
+    if none could be read."""
+    found, errors = [], []
+    for repo in REPOS:
+        try:
+            info = _newer_in(repo)
+        except Exception as e:      # 404 (private / not created yet), network...
+            errors.append(e)
+            continue
+        if info:
+            found.append(info)
+    if found:
+        return max(found, key=lambda i: parse(i[0]))
+    if len(errors) == len(REPOS):
+        raise errors[0]
+    return None
 
 
 def download(info, dest: Path, progress=None):

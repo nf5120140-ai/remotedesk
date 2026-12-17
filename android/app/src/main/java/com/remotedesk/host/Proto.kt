@@ -198,6 +198,11 @@ class Config(ctx: Context) {
         get() = p.getString("device_name", null) ?: (Build.MANUFACTURER.replaceFirstChar { it.uppercase() } + " " + Build.MODEL)
         set(v) = p.edit().putString("device_name", v).apply()
 
+    /** Registration token (the start screen registers with a code sent by email). */
+    var account: String
+        get() = p.getString("account", "") ?: ""
+        set(v) = p.edit().putString("account", v).apply()
+
     fun hasPassword() = key.isNotEmpty() && keyId == id
 
     fun setPassword(pw: String) {

@@ -123,6 +123,7 @@
       <label class="check"><input id="remember" type="checkbox" checked> שמור את המחשב - בפעם הבאה בלי סיסמה</label>
       <button id="go" class="primary" type="submit">התחבר עם סיסמה</button>
       <button id="ask" class="secondary" type="button">🔔 בקש אישור מהצד השני (בלי סיסמה)</button>
+      <button id="reg-open" class="secondary" type="button" hidden>הרשמה עם מייל</button>
       <div id="err"></div>
     </form>
     <div class="hint" id="hint">החיבור מוצפן מקצה לקצה 🔒<br>
@@ -141,6 +142,20 @@
     <div id="f-list" style="overflow:auto;flex:1;min-height:120px;border:1px solid var(--border);border-radius:10px"></div>
     <button id="f-here" class="primary" type="button">✔ שמור כאן</button>
     <button id="f-cancel" class="secondary" type="button">ביטול</button>
+  </div>
+</div>
+
+<div id="reg" class="modal">
+  <div class="card">
+    <h2 style="margin:0 0 8px;font-size:19px">הרשמה ל-RemoteDesk</h2>
+    <form id="reg-form">
+      <label for="reg-in" id="reg-hint">הקלד את כתובת המייל שלך, ונשלח אליה קוד בן 6 ספרות</label>
+      <input id="reg-in" class="field" dir="ltr" type="email" autocomplete="email" required>
+      <div id="reg-err" role="alert" style="color:#ff8a80;min-height:22px;margin-top:8px;font-size:14px"></div>
+      <button id="reg-go" class="primary" type="submit">שלח לי קוד</button>
+      <button id="reg-back" class="secondary" type="button" hidden>מייל אחר / קוד חדש</button>
+      <button id="reg-x" class="secondary" type="button">לא עכשיו</button>
+    </form>
   </div>
 </div>
 
@@ -223,6 +238,7 @@ const ERRORS = {
   impostor: "המחשב המרוחק לא עבר בדיקת זהות (ייתכן ניסיון התחזות)",
   protocol: "תשובה לא צפויה מהמחשב המרוחק",
   refused: "החיבור נדחה",
+  account_required: "כדי להתחבר יש להירשם קודם עם כתובת מייל",
   not_trusted: "הטלפון כבר לא מורשה להיכנס למחשב הזה. התחבר עם סיסמה או בקש אישור",
   declined: "המשתמש במחשב המרוחק דחה את הבקשה",
   no_approver: "אין מי שיאשר במחשב המרוחק (אף אחד לא מחובר אליו). התחבר עם סיסמה",
@@ -298,7 +314,7 @@ class Session {
     const method = opts.method;
     const keyP = method === "password" ? deriveKey(opts.password, id) : null;   // start PBKDF2 early
     const first = this.recvText();
-    ws.send(JSON.stringify({ type: "connect", id }));
+    ws.send(JSON.stringify({ type: "connect", id, account: account() }));
     let r = await first;
     if (r.type !== "connected") throw errOf(r, "refused");
     r = await this.recvText();
@@ -393,6 +409,11 @@ function deviceName() {
   const kind = /iPhone/.test(ua) ? "אייפון" : /iPad/.test(ua) ? "אייפד" : /Android/.test(ua) ? "טלפון אנדרואיד" : "דפדפן";
   return store("device_name") || kind;
 }
+// Registration: email -> one-time code -> token of this browser / phone
+function account() {
+  try { const a = window.RemoteDeskApp && window.RemoteDeskApp.getAccount && window.RemoteDeskApp.getAccount(); if (a) return a; } catch {}
+  return store("account") || "";
+}
 const savedAll = () => store("saved") || {};
 function saveComputer(id, patch) { const all = savedAll(); all[id] = { ...(all[id] || {}), ...patch }; store("saved", all); renderSaved(); }
 
@@ -450,6 +471,7 @@ async function start(id, opts) {
       $("rid").value = fmt(id);
     }
     if (!s.cancelled) $("err").textContent = err.message || "החיבור נכשל";
+    if (err.code === "account_required") openReg(() => start(id, opts));
     return;
   }
   pending = null;
@@ -462,6 +484,60 @@ async function start(id, opts) {
   session.resume = opts.method === "request" ? null : { method: opts.method, password: opts.password, trustKey: opts.trustKey };
   startSession();
 }
+// ---- registration window
+const REG_ERRORS = {
+  email_bad: "כתובת המייל לא תקינה", rate: "יותר מדי בקשות. נסה שוב מאוחר יותר", blocked: "החשבון הזה חסום. פנה לתמיכה",
+  code_bad: "הקוד שגוי", code_expired: "הקוד פג תוקף. בקש קוד חדש", code_locked: "יותר מדי ניסיונות שגויים. בקש קוד חדש",
+  send_failed: "שליחת המייל נכשלה. נסה שוב בעוד כמה דקות",
+};
+let regEmail = "", regThen = null;
+function accountRequest(msg) {
+  return new Promise((resolve, reject) => {
+    const w = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/");
+    const fail = () => { clearTimeout(t); reject(new Error("אין חיבור לשרת. נסה שוב")); try { w.close(); } catch {} };
+    const t = setTimeout(fail, 40000);
+    w.onopen = () => w.send(JSON.stringify({ type: "account", ...msg }));
+    w.onerror = fail; w.onclose = fail;
+    w.onmessage = (e) => {
+      clearTimeout(t); w.onclose = null; w.close();
+      const r = JSON.parse(e.data);
+      if (r.type === "account" && r.ok) resolve(r);
+      else reject(new Error(REG_ERRORS[r.error] || "ההרשמה לא זמינה כרגע. נסה שוב בעוד כמה דקות"));
+    };
+  });
+}
+function regStep(email) {
+  regEmail = email;
+  const i = $("reg-in");
+  i.value = ""; i.type = email ? "text" : "email"; i.inputMode = email ? "numeric" : "email";
+  i.autocomplete = email ? "one-time-code" : "email";
+  $("reg-hint").textContent = email ? `שלחנו קוד אל ${email}. הקלד אותו כאן (כדאי לבדוק גם בדואר הזבל)` : "הקלד את כתובת המייל שלך, ונשלח אליה קוד בן 6 ספרות";
+  $("reg-go").textContent = email ? "אישור" : "שלח לי קוד";
+  $("reg-back").hidden = !email; $("reg-err").textContent = ""; i.focus();
+}
+function openReg(then) { regThen = then || null; $("reg").style.display = "flex"; if (!regEmail) regStep(""); }
+const refreshReg = () => { $("reg-open").hidden = !!account(); };
+$("reg-open").onclick = () => openReg();
+$("reg-back").onclick = () => regStep("");
+$("reg-x").onclick = () => { $("reg").style.display = "none"; };
+$("reg-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const v = $("reg-in").value.trim(); if (!v || $("reg-go").disabled) return;
+  $("reg-go").disabled = true; $("reg-err").textContent = "";
+  try {
+    if (!regEmail) { await accountRequest({ action: "start", email: v }); regStep(v); }
+    else {
+      const r = await accountRequest({ action: "verify", email: regEmail, code: v, device: deviceName(), source: window.RemoteDeskApp ? "android" : "web" });
+      store("account", r.token);
+      if (window.RemoteDeskApp && window.RemoteDeskApp.setAccount) window.RemoteDeskApp.setAccount(r.token);
+      $("reg").style.display = "none"; $("err").textContent = ""; regEmail = ""; refreshReg();
+      const then = regThen; regThen = null; if (then) then();
+    }
+  } catch (err) { $("reg-err").textContent = err.message; }
+  $("reg-go").disabled = false;
+});
+refreshReg();
+
 $("cancel-wait").onclick = () => { if (pending) pending.cancel(); $("waiting").style.display = "none"; };
 
 function readId() {

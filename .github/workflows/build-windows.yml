@@ -205,6 +205,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs: [build, android, win7]
     runs-on: ubuntu-latest
+    env:
+      # Fine-grained token, "Contents: write" on remotedesk-releases only
+      RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
     steps:
       - uses: actions/download-artifact@v5
         with:
@@ -214,6 +217,34 @@ jobs:
       - name: Publish release (permanent download link)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: RemoteDesk 1.0.${{ github.run_number }}
+          make_latest: true
+          body: |
+            ## הורדה
+            * **RemoteDesk-Setup.exe** - תוכנה למחשב Windows (מומלץ). מריצים, מאשרים, ומסמנים "התקן כשירות מערכת".
+            * **RemoteDesk-Android.apk** - אפליקציה לטלפון אנדרואיד, כדי שאפשר יהיה לשלוט בטלפון מרחוק.
+            * **RemoteDesk.exe** - גרסה ניידת למחשב, בלי התקנה.
+            * **RemoteDesk-Win7-Setup.exe** - למחשבי **Windows 7** (64 ביט, SP1 עם עדכונים). מתעדכנת לבד בנפרד.
+
+            לשליטה **מהטלפון** במחשב לא צריך להתקין כלום: פותחים בדפדפן את https://remote.naftalikempe.com
+
+            נבדק אוטומטית: התקנת שירות Windows, חיבור, צילום מסך, שליטה בעכבר, הסרה; הצפנה זהה בין המחשב לטלפון.
+          files: |
+            out/RemoteDesk-Setup.exe
+            out/RemoteDesk.exe
+            out/RemoteDesk.exe.sha256
+            out/RemoteDesk-Android.apk
+            out/RemoteDesk-Win7-Setup.exe
+            out/RemoteDesk-Win7.exe
+            out/RemoteDesk-Win7.exe.sha256
+
+      - name: Publish the same files to the public downloads repository
+        if: env.RELEASES_TOKEN != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: nf5120140-ai/remotedesk-releases
+          token: ${{ env.RELEASES_TOKEN }}
           tag_name: v1.0.${{ github.run_number }}
           name: RemoteDesk 1.0.${{ github.run_number }}
           make_latest: true

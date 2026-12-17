@@ -9,13 +9,17 @@ host verifies them itself with a challenge/response.
 Run:  python relay.py            (listens on $PORT or 8765)
 """
 import asyncio
+import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
 import time
 from collections import defaultdict
 
+import re
+import urllib.request
 from pathlib import Path
 
 from websockets.asyncio.server import serve
@@ -28,6 +32,64 @@ log = logging.getLogger("relay")
 
 MAX_MSG = 8 * 1024 * 1024          # max single message (a JPEG frame)
 CONNECT_LIMIT = 20                 # connect attempts per IP per minute
+
+
+# ---- accounts: people register by themselves with a one-time code sent by email.
+# The relay passes the messages on to the account service, so on filtered
+# networks only the relay's own address has to be reachable.
+ACCOUNT_URL = os.environ.get(
+    "ACCOUNT_URL", "https://anghaickxsvaaolyhrfn.supabase.co/functions/v1/remotedesk-auth")
+# "1" = only registered computers may connect. Turn on after every installed
+# copy has been updated and registered - older versions cannot register.
+REQUIRE_ACCOUNT = os.environ.get("REQUIRE_ACCOUNT", "") == "1"
+TOKEN_RE = re.compile(r"[0-9a-f]{64}")
+_account_ok: dict[str, float] = {}         # token -> time it was last confirmed
+
+
+def _account_post(body):
+    req = urllib.request.Request(ACCOUNT_URL, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        return json.loads(r.read(20000))
+
+
+async def account_allowed(token):
+    if not REQUIRE_ACCOUNT:
+        return True
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        return False
+    if time.time() - _account_ok.get(token, 0) < 600:
+        return True
+    try:
+        ok = (await asyncio.to_thread(_account_post, {"action": "check", "token": token})).get("ok") is True
+    except Exception as e:                 # service down: do not cut off everybody
+        log.warning("account check unavailable: %r", e)
+        return True
+    if ok:
+        if len(_account_ok) > 20000:
+            _account_ok.clear()
+        _account_ok[token] = time.time()
+    else:
+        _account_ok.pop(token, None)
+    return ok
+
+
+async def handle_account(ws, m):
+    """First message {"type": "account", "action": "start" | "verify", ...}."""
+    if rate_limited("account:" + client_ip(ws)):
+        await send_json(ws, type="account", ok=False, error="rate")
+        return
+    action = m.get("action")
+    if action not in ("start", "verify"):
+        await send_json(ws, type="error", message="bad hello")
+        return
+    body = {k: str(m.get(k, ""))[:200] for k in ("email", "code", "device", "source")}
+    try:
+        r = await asyncio.to_thread(_account_post, {**body, "action": action})
+    except Exception as e:
+        log.warning("account service failed: %r", e)
+        r = {"ok": False, "error": "server"}
+    await send_json(ws, type="account", **{k: r[k] for k in ("ok", "error", "token", "email") if k in r})
 
 
 class Host:
@@ -199,13 +261,18 @@ async def handler(ws):
     try:
         first = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
         kind = first.get("type")
-        if kind == "register":
+        if kind == "account":
+            await handle_account(ws, first)
+        elif kind in ("register", "connect") and not await account_allowed(first.get("account")):
+            await send_json(ws, type="error", code="account_required",
+                            message="registration required")
+        elif kind == "register":
             await handle_host(ws, str(first.get("id", "")), str(first.get("secret", "")))
         elif kind == "connect":
             await handle_viewer(ws, str(first.get("id", "")))
         else:
             await send_json(ws, type="error", message="bad hello")
-    except (asyncio.TimeoutError, ValueError, ConnectionClosed):
+    except (asyncio.TimeoutError, ValueError, AttributeError, ConnectionClosed):
         pass
 
 
@@ -213,6 +280,22 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                  ".json": "application/manifest+json", ".png": "image/png",
                  ".svg": "image/svg+xml", ".css": "text/css; charset=utf-8"}
+
+
+# The diagnostics page shows IP addresses, so it is off unless DIAG_PASSWORD is
+# set, and then asks for it (any user name).
+DIAG_PASSWORD = os.environ.get("DIAG_PASSWORD", "")
+
+
+def diag_allowed(request):
+    try:
+        scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "basic":
+            return False
+        given = base64.b64decode(value, validate=True).partition(b":")[2]
+    except ValueError:
+        return False
+    return bool(DIAG_PASSWORD) and hmac.compare_digest(given, DIAG_PASSWORD.encode())
 
 
 def static_response(status, body, ctype):
@@ -237,7 +320,10 @@ async def http_handler(connection, request):
     path = request.path.split("?", 1)[0]
     if path in ("/", ""):
         path = "/index.html"
-    if path.startswith("/diag/"):
+    if path.startswith("/diag/") and DIAG_PASSWORD:
+        if not diag_allowed(request):
+            return Response(401, "Unauthorized", Headers([
+                ("WWW-Authenticate", 'Basic realm="diag"'), ("Content-Length", "0")]), b"")
         hid = path[6:]
         now = time.time()
         lines = [f"-{now - t:6.0f}s  {w}" for t, w in events.get(hid, [])] or ["no events"]
