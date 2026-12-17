@@ -9,7 +9,9 @@ host verifies them itself with a challenge/response.
 Run:  python relay.py            (listens on $PORT or 8765)
 """
 import asyncio
+import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -215,6 +217,22 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
                  ".svg": "image/svg+xml", ".css": "text/css; charset=utf-8"}
 
 
+# The diagnostics page shows IP addresses, so it is off unless DIAG_PASSWORD is
+# set, and then asks for it (any user name).
+DIAG_PASSWORD = os.environ.get("DIAG_PASSWORD", "")
+
+
+def diag_allowed(request):
+    try:
+        scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "basic":
+            return False
+        given = base64.b64decode(value, validate=True).partition(b":")[2]
+    except ValueError:
+        return False
+    return bool(DIAG_PASSWORD) and hmac.compare_digest(given, DIAG_PASSWORD.encode())
+
+
 def static_response(status, body, ctype):
     headers = Headers([
         ("Content-Type", ctype),
@@ -237,7 +255,10 @@ async def http_handler(connection, request):
     path = request.path.split("?", 1)[0]
     if path in ("/", ""):
         path = "/index.html"
-    if path.startswith("/diag/"):
+    if path.startswith("/diag/") and DIAG_PASSWORD:
+        if not diag_allowed(request):
+            return Response(401, "Unauthorized", Headers([
+                ("WWW-Authenticate", 'Basic realm="diag"'), ("Content-Length", "0")]), b"")
         hid = path[6:]
         now = time.time()
         lines = [f"-{now - t:6.0f}s  {w}" for t, w in events.get(hid, [])] or ["no events"]
